@@ -28,6 +28,12 @@ Telegram으로 알려 주는 macOS용 CLI입니다. 결제와 취소는 하지 �
 
 Unofficial interface; may conflict with Korail's terms of service. Details are in the [operator guide](DESIGN.md#operator-guide).
 
+## Responsible use
+
+- Use it for your own trip with your own account. Do not run several accounts or instances.
+- Do not lower the request interval or add code to get around Korail's rate limits or bot detection. The 5 second floor is a deliberate limit, not a default to tune away.
+- The interface is unofficial and may conflict with Korail's terms of service. Read them and decide for yourself; the authors accept no responsibility for account action or missed trains.
+
 ## Documentation
 
 Install, configuration, usage, and recovery steps are in the [operator guide](DESIGN.md#operator-guide). Design invariants and research are in [DESIGN.md](DESIGN.md).
