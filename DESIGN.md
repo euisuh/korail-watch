@@ -442,8 +442,10 @@ State is stored under
 reservation response leaves an unresolved intent and stops new reservations. Reconciliation clears
 the intent only when the account records identify a unique, conflict-free
 outcome. A security block during dispatch persists across restarts, even when
-the account confirms the reservation. On restart, the watcher checks provider
-records before retrying a pending payment reminder.
+the account confirms the reservation. A restart checks durable stops before
+provider login and independently retries any due sanitized stop alert. Before
+retrying a pending payment reminder, the watcher checks provider records and
+refreshes the reminder and stored hold together, keeping the existing backoff.
 Run `korail-watch status`, then inspect reservations and tickets in the official
 Korail app before taking further action. An empty app view alone is not proof
 that an uncertain write failed. Pause before manual booking or changing the trip,
@@ -455,7 +457,10 @@ preserves both the hold and pending notification for operator recovery.
 
 Legacy state remains compatible: a stored hold without a `kind` is treated as a
 seated hold. Continuous mode does not use expiry to resolve an ambiguous write or
-unproven waitlist follow-up. Do not delete queue, hold, paid-exclusion, or archive
+unproven waitlist follow-up. Each expiry check requires the booking PNR to be
+absent from the complete reservation and ticket snapshots. A paid segment with
+that PNR interrupts expiry verification, even if it represents another journey.
+Do not delete queue, hold, paid-exclusion, or archive
 state to force another attempt.
 
 Before attempting a deferred waitlist candidate, the watcher refreshes that exact

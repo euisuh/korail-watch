@@ -52,9 +52,15 @@ a simulated notifier, and temporary SQLite state. Run any fault with
 | `blocked-after-write` | `blocked` even after recovering the hold and restarting |
 
 The simulator checks dispatch counts, hold recovery, pending intents, and
-persistence of the security stop. It exercises the provider interface shared by
-railway adapters. For offline adapter coverage, implement the same reservation,
-ticket, search, and reserve methods with fixture data.
+persistence of the security stop.
+
+To test a railway adapter, inherit from
+[`AdapterConformance`](tests/test_adapter_conformance.py) and `unittest.TestCase`.
+Implement `make_fixture()` with a trip, a factory for fresh adapters backed by
+one offline account, and a count of backend reservation writes. The suite freezes
+time and reopens the same state directory after crashes before dispatch and after
+the provider commits. It checks that recovery never dispatches another booking.
+See [Korail's fixture](tests/test_adapter.py) for an example.
 
 ## Documentation
 

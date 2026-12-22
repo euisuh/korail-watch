@@ -212,6 +212,16 @@ def _confirm(db: sqlite3.Connection, hold: Hold) -> None:
         )
 
 
+def _refresh_hold(db: sqlite3.Connection, previous: Hold, current: Hold) -> dict:
+    data = _hold_data(current)
+    _set(db, "hold", data)
+    db.execute(
+        "UPDATE outbox SET payload = ? WHERE id = 1 AND payload = ?",
+        (_message(current), _message(previous)),
+    )
+    return data
+
+
 def _confirm_queue(db: sqlite3.Connection, hold: Hold) -> None:
     with db:
         _set(db, "queue", _hold_data(hold))
@@ -265,6 +275,12 @@ def _preserve_mismatch(db: sqlite3.Connection, hold: Hold) -> None:
         _set(db, "ambiguous_hold", _hold_data(hold))
 
 
+_SECURITY_STOP_ALERT = (
+    "Korail watch stopped after a security block. Check the official Korail app "
+    "and private diagnostics.jsonl. No new booking will be attempted."
+)
+
+
 def _preserve_queue_unknown(db: sqlite3.Connection, queued: dict, remote: list[Hold], reason: str) -> None:
     with db:
         _set(
@@ -280,6 +296,7 @@ def _preserve_queue_unknown(db: sqlite3.Connection, queued: dict, remote: list[H
         db.execute(
             "INSERT OR REPLACE INTO outbox(id, payload) VALUES (1, ?)",
             (
+                _SECURITY_STOP_ALERT if reason == "provider-blocked" else
                 f"Korail waitlist {queued['reference']} can no longer be confirmed ({reason}). "
                 "Do not create another booking automatically; check the Korail app.",
             ),
@@ -303,6 +320,7 @@ def _preserve_expiry_unknown(db: sqlite3.Connection, hold, reason: str) -> None:
         db.execute(
             "INSERT OR REPLACE INTO outbox(id, payload) VALUES (1, ?)",
             (
+                _SECURITY_STOP_ALERT if reason == "provider-blocked" else
                 f"Korail reservation {reference} monitoring stopped "
                 f"({reason}); check the official Korail app. No new booking will be attempted.",
             ),
@@ -579,10 +597,10 @@ def _resume_single_hold(db: sqlite3.Connection, local: dict, provider, notifier,
         return "ambiguous"
 
     paid = next((item for item in remote if _pays_hold(item, held)), None)
-    current = any(
-        not item.paid and item.reference == held.reference
-        and _same_train(item.train, held.train) and item.kind == held.kind
-        for item in remote
+    current = next(
+        (item for item in remote if not item.paid and item.reference == held.reference
+         and _same_train(item.train, held.train) and item.kind == held.kind),
+        None,
     )
     if paid:
         if not current:
@@ -590,6 +608,9 @@ def _resume_single_hold(db: sqlite3.Connection, local: dict, provider, notifier,
             _drain_outbox(db, notifier, wait=wait)
             return "existing-ticket"
         _confirm_paid_overlap(db, held, paid, continuous=False)
+    elif current:
+        with db:
+            _refresh_hold(db, held, current)
     if current:
         _drain_outbox(db, notifier, wait=wait)
     return "existing-hold"
@@ -667,11 +688,10 @@ def _monitor_hold(
                 _preserve_expiry_unknown(db, local, "identity-mismatch")
                 _drain_queue_outbox(db, notifier)
                 return "ambiguous"
-            local = _hold_data(current)
-            held = current
-            deadline = datetime.fromisoformat(held.deadline) if held.deadline else None
+            deadline = datetime.fromisoformat(current.deadline) if current.deadline else None
             with db:
-                _set(db, "hold", local)
+                local = _refresh_hold(db, held, current)
+                held = current
                 overlap = _get(db, "paid_overlap")
                 marker = {"hold_reference": held.reference, "train": _train_data(held.train)}
                 if paid_current and overlap != marker:
@@ -700,6 +720,13 @@ def _monitor_hold(
             _drain_queue_outbox(db, notifier)
             return "paid"
 
+        if any((item.pnr or item.reference) == (held.pnr or held.reference) for item in remote):
+            _reset_expiry_absence(db)
+            if not wait:
+                return "payment-pending"
+            time.sleep(30.0)
+            continue
+
         now = _now()
         if deadline is None or now < deadline + timedelta(seconds=60):
             _reset_expiry_absence(db)
@@ -709,12 +736,20 @@ def _monitor_hold(
             continue
 
         absence = _get(db, "expiry_absence")
-        if not isinstance(absence, dict) or absence.get("reference") != held.reference:
+        if (
+            not isinstance(absence, dict)
+            or absence.get("reference") != held.reference
+            or absence.get("all_account_records_checked") is not True
+        ):
             with db:
                 _set(
                     db,
                     "expiry_absence",
-                    {"reference": held.reference, "first_absent_at": now.isoformat()},
+                    {
+                        "reference": held.reference,
+                        "first_absent_at": now.isoformat(),
+                        "all_account_records_checked": True,
+                    },
                 )
             if not wait:
                 return "expiry-verifying"
@@ -1397,16 +1432,37 @@ def run(
     with _lock(state_dir) as acquired:
         if not acquired:
             return "locked"
-        if on_start is not None:
-            on_start()
         with closing(_connect(state_dir)) as db:
             while True:
                 local = _get(db, "hold")
                 queue = _get(db, "queue")
                 queue_active = bool(queue or (local and local.get("kind", "seated") == "waitlist"))
-                stop = _get(db, "reconciliation_unknown")
-                if stop and stop.get("reason") == "reservation-blocked":
+                account_stop = _get(db, "reconciliation_unknown")
+                expiry_stop = _get(db, "expiry_unknown")
+                queue_stop = _get(db, "queue_unknown")
+                mismatch = _get(db, "ambiguous_hold")
+                intent = _get(db, "intent")
+                if any(
+                    stop and stop.get("reason", "").endswith("-blocked")
+                    for stop in (account_stop, expiry_stop, queue_stop)
+                ):
+                    with db:
+                        db.execute(
+                            "UPDATE outbox SET payload = ? WHERE id = 1",
+                            (_SECURITY_STOP_ALERT,),
+                        )
+                    _drain_queue_outbox(db, notifier)
                     return "blocked"
+                continuous_stop = continuous and (expiry_stop or account_stop or mismatch or queue_stop)
+                idle_stop = not local and (
+                    queue_stop or (not queue and (account_stop or (mismatch and not intent)))
+                )
+                if continuous_stop or idle_stop:
+                    _drain_queue_outbox(db, notifier)
+                    return "ambiguous"
+                if on_start is not None:
+                    on_start()
+                    on_start = None
                 seated_hold = local and not queue_active and not local.get("paid")
                 if not seated_hold:
                     if continuous or queue_active:
@@ -1415,15 +1471,7 @@ def run(
                         _drain_outbox(db, notifier, wait=armed and not once)
 
                 if continuous:
-                    durable_unknown = (
-                        _get(db, "expiry_unknown")
-                        or _get(db, "reconciliation_unknown")
-                        or _get(db, "ambiguous_hold")
-                        or _get(db, "queue_unknown")
-                    )
-                    if durable_unknown:
-                        return "ambiguous"
-                    if local and _get(db, "intent"):
+                    if local and intent:
                         _preserve_account_unknown(db, "intent-with-active-hold", [])
                         _drain_queue_outbox(db, notifier)
                         return "ambiguous"
@@ -1462,8 +1510,6 @@ def run(
                         continue
                     return result
 
-                if _get(db, "queue_unknown"):
-                    return "ambiguous"
                 if queue:
                     result = _monitor_queue(
                         db,
@@ -1476,11 +1522,6 @@ def run(
                     if continuous and not once and result in {"allocated", "paid"}:
                         continue
                     return result
-                if _get(db, "reconciliation_unknown") or (
-                    _get(db, "ambiguous_hold") and not _get(db, "intent")
-                ):
-                    return "ambiguous"
-
                 try:
                     if continuous and not _get(db, "intent"):
                         result = _reconcile_continuous(db, trip, provider)

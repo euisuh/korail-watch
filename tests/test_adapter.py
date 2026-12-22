@@ -24,6 +24,7 @@ from korail_watch.domain import (
 from korail_watch import korail
 from korail_watch.korail import KorailProvider
 from korail_watch.notifier import TelegramNotifier
+from tests.test_adapter_conformance import AdapterConformance
 
 
 class _SoldOut(Exception):
@@ -215,6 +216,28 @@ def ticket_list_payload(*rows):
             {"ticket_list": [{"train_info": [row]}]} for row in rows
         ],
     }
+
+
+class KorailConformanceTests(AdapterConformance, unittest.TestCase):
+    def make_fixture(self):
+        reservations = []
+
+        class Client(FakeClient):
+            def reservations(self):
+                return list(reservations)
+
+            def reserve(self, *args, **kwargs):
+                reservation = super().reserve(*args, **kwargs)
+                reservations.append(reservation)
+                return reservation
+
+        def make_adapter():
+            adapter = provider(Client())
+            paid_tickets(adapter)
+            return adapter
+
+        self.enterContext(patch.object(requests.Session, "request", side_effect=AssertionError("live HTTP")))
+        return Trip("2026-09-24", "12:00", "18:00", ("서울",), ("대전",)), make_adapter, lambda: len(reservations)
 
 
 class ProviderTests(unittest.TestCase):

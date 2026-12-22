@@ -610,6 +610,42 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(notifier.messages)
         self.assertFalse(any("payment deadline" in message for message in notifier.messages))
 
+    def test_security_stop_retries_due_alert_without_provider_login_or_reads(self):
+        class BlockAfterWrite(Provider):
+            def reserve(self, *args):
+                super().reserve(*args)
+                raise BlockedError("private response text")
+
+        now = datetime(2099, 9, 24, 11, 0, tzinfo=KST)
+        options = {"armed": True, "once": True}
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual(
+                "blocked",
+                run(trip(), BlockAfterWrite([train()]), Notifier(TransientError(retry_after=60)),
+                    self.state, continuous=True, **options),
+            )
+            self.assertEqual(1, status(self.state)["notifications_pending"])
+            provider, notifier = Provider([train()]), Notifier()
+            with patch.object(provider, "reservations") as reads, patch.object(provider, "search") as search, patch(
+                "korail_watch.engine.time.sleep"
+            ) as sleep, patch.object(provider, "reserve") as reserve:
+                def login():
+                    self.fail("login attempted after durable stop")
+
+                self.assertEqual("blocked", run(trip(), provider, notifier, self.state, on_start=login, **options))
+                self.assertEqual([], notifier.messages)
+                clock.return_value += timedelta(seconds=60)
+                self.assertEqual("blocked", run(trip(), provider, notifier, self.state, on_start=login, **options))
+                reads.assert_not_called()
+                search.assert_not_called()
+                reserve.assert_not_called()
+                sleep.assert_not_called()
+            self.assertEqual(1, len(notifier.messages))
+            self.assertIn("security block", notifier.messages[0])
+            self.assertNotIn("private response text", notifier.messages[0])
+            self.assertNotIn("payment deadline", notifier.messages[0])
+            self.assertEqual(0, status(self.state)["notifications_pending"])
+
     def test_crash_after_provider_write_reconciles_availability_independent_identity(self):
         selected = train()
         reconciled = Hold("R3", train(general=False, special=False), None, None)
@@ -1052,6 +1088,48 @@ class EngineTests(unittest.TestCase):
                 "paid",
             )
         self.assertIsNone(status(self.state)["hold"])
+
+    def test_continuous_same_pnr_other_paid_segment_resets_expiry_evidence(self):
+        held = Hold("H1", train(), "2099-09-24T12:00:00+09:00", 50_000)
+        self._seed_hold(held)
+        provider, notifier = Provider(), Notifier()
+        options = {"armed": True, "once": True, "continuous": True}
+        now = datetime(2099, 9, 24, 12, 2, tzinfo=KST)
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual("expiry-verifying", run(trip(), provider, notifier, self.state, **options))
+            for date in ("2099-09-24", "2099-09-25"):
+                clock.return_value += timedelta(seconds=31)
+                segment = train(date=date, departure="대전", arrival="부산")
+                provider.paid = [Hold("SALE-2", segment, None, None, paid=True, pnr="H1")]
+                self.assertEqual("payment-pending", run(trip(), provider, notifier, self.state, **options))
+                self.assertIsNone(status(self.state)["expiry_absence"])
+            provider.paid = []
+            self.assertEqual("expiry-verifying", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual([], status(self.state)["expired_holds"])
+        self.assertEqual([], provider.reserve_calls)
+
+    def test_continuous_refreshes_pending_reminder_without_resetting_backoff(self):
+        provider, notifier = Provider([train()]), Notifier(TransientError(retry_after=60))
+        options = {"armed": True, "once": True, "continuous": True}
+        now = datetime(2099, 9, 24, 11, 0, tzinfo=KST)
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual("reserved", run(trip(), provider, notifier, self.state, **options))
+            refreshed = Hold("R1", train(), "2099-09-24T12:11:00+09:00", 50_000)
+            provider.remote = [refreshed]
+            self.assertEqual("payment-pending", run(trip(), provider, notifier, self.state, **options))
+            self.assertEqual(1, len(notifier.messages))
+            self.assertEqual(refreshed.deadline, status(self.state)["hold"]["deadline"])
+            with sqlite3.connect(self.state / "state.sqlite3") as db:
+                payload, attempts, next_attempt = db.execute(
+                    "SELECT payload, attempts, next_attempt FROM outbox WHERE id = 1"
+                ).fetchone()
+            self.assertIn(refreshed.deadline, payload)
+            self.assertEqual((1, now.timestamp() + 60), (attempts, next_attempt))
+            clock.return_value += timedelta(seconds=60)
+            provider.remote = [Hold("R1", train(), None, 50_000)]
+            self.assertEqual("existing-hold", run(trip(), provider, notifier, self.state, armed=True, once=True))
+            self.assertIn("payment deadline unavailable", notifier.messages[-1])
+            self.assertEqual(2, len(notifier.messages))
 
     def test_continuous_paid_overlap_notifies_once_without_resetting_backoff(self):
         held = Hold("H1", train(), "2099-09-24T13:00:00+09:00", 50_000)
