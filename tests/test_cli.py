@@ -359,7 +359,7 @@ esac
     def test_status_redacts_paid_references_recursively(self):
         snapshot = {
             "hold": {"reference": "unpaid-pnr", "paid": False},
-            "paid_tickets": [{"reference": "sale-ref-return-password", "paid": True}],
+            "paid_tickets": [{"reference": "sale-ref-return-password", "paid": True, "pnr": "private-pnr"}],
             "evidence": {"remote": [{"reference": "nested-paid-secret", "paid": True}]},
         }
         output = StringIO()
@@ -367,9 +367,10 @@ esac
             self.assertEqual(0, cli.main(["status"]))
         displayed = output.getvalue()
         self.assertIn("unpaid-pnr", displayed)
-        self.assertEqual(2, displayed.count("[redacted]"))
+        self.assertEqual(3, displayed.count("[redacted]"))
         self.assertNotIn("sale-ref-return-password", displayed)
         self.assertNotIn("nested-paid-secret", displayed)
+        self.assertNotIn("private-pnr", displayed)
 
     def test_network_commands_do_not_login_or_notify_when_locked(self):
         from korail_watch.engine import _lock
@@ -387,8 +388,44 @@ esac
                 provider.return_value.login.assert_not_called()
                 notifier.return_value.send.assert_not_called()
 
+    def test_telegram_startup_outage_does_not_prevent_existing_hold_monitoring(self):
+        from korail_watch.domain import Hold, Train, TransientError
+        from korail_watch.engine import status
+
+        train = Train("K1", "2099-09-24", "서울", "대전", "12:30", "13:30", True, False)
+        held = Hold("H1", train, "2099-09-24T12:20:00+09:00", 50_000)
+        paid = Hold("SALE", train, None, 50_000, paid=True, pnr="H1")
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._trip_config(directory)
+            state = Path(directory) / "state"
+            with patch("korail_watch.cli.load_credentials"), patch(
+                "korail_watch.korail.KorailProvider"
+            ) as provider, patch("korail_watch.notifier.TelegramNotifier") as notifier:
+                provider.return_value.reservations.side_effect = [[held], [], []]
+                provider.return_value.tickets.side_effect = [[], [paid], [paid]]
+                notifier.return_value.send.side_effect = TransientError("Telegram unavailable")
+                args = cli._parser().parse_args([
+                    "watch", "--arm", "--continuous", "--config", str(config), "--state-dir", str(state),
+                ])
+                with self.assertRaisesRegex(TransientError, "Telegram unavailable"):
+                    cli._execute(args)
+                provider.return_value.login.assert_called_once_with()
+                self.assertEqual(3, provider.return_value.reservations.call_count)
+                provider.return_value.search.assert_not_called()
+                provider.return_value.reserve.assert_not_called()
+                self.assertIn("armed and starting", notifier.return_value.send.call_args.args[0])
+            snapshot = status(state)
+            self.assertIsNone(snapshot["hold"])
+            self.assertEqual("H1", snapshot["paid_tickets"][0]["pnr"])
+            self.assertEqual(1, snapshot["notifications_pending"])
+
     def test_demo_replays_failure_scenarios_offline(self):
-        for scenario, expected in (("lost-response", "existing-hold"), ("unknown-write", "ambiguous")):
+        for scenario, expected in (
+            ("lost-response", "existing-hold"),
+            ("unknown-write", "ambiguous"),
+            ("blocked-preflight", "blocked"),
+            ("different-pnr", "payment-pending"),
+        ):
             with self.subTest(scenario=scenario), patch(
                 "socket.socket.connect", side_effect=AssertionError("network")
             ), patch("korail_watch.cli.load_credentials") as load, redirect_stdout(StringIO()) as output:

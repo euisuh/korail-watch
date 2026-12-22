@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import re
 import threading
 import time
 from datetime import datetime
@@ -200,8 +201,8 @@ class _PacedSession(requests.Session):
                     reference = _required(train, "h_pnr_no")
                     value = (
                         train.get("h_rsv_tp_cd"),
-                        _integer(train.get("h_tot_seat_cnt")),
-                        _integer(train.get("h_tot_stnd_cnt")),
+                        _passenger_count(train.get("h_tot_seat_cnt")),
+                        _passenger_count(train.get("h_tot_stnd_cnt")),
                     )
                     snapshot[reference] = value if reference not in snapshot or snapshot[reference] == value else None
                     count += 1
@@ -241,7 +242,7 @@ class _PacedSession(requests.Session):
                 row = train_info[0]
                 if not isinstance(row, dict) or row.get("h_psg_tp_cd") != "1":
                     return
-                if _integer(row.get("h_seat_cnt")) != 1:
+                if _passenger_count(row.get("h_seat_cnt")) != 1:
                     return
                 pnr = _required(row, "h_pnr_no")
                 reference = "-".join(
@@ -335,7 +336,7 @@ class KorailProvider:
         }
         if seat_class not in options:
             raise ValueError("unsupported reservation kind")
-        if adults != 1:
+        if type(adults) is not int or adults != 1:
             raise ValueError("exactly one adult is supported")
         if train.raw is None:
             raise ValueError("train does not contain its provider record")
@@ -553,12 +554,13 @@ class KorailProvider:
         )
 
     def _hold(self, raw, *, paid: bool) -> Hold:
+        pnr = None
         if paid:
             reference = raw.get_ticket_no()
             deadline = None
-            seats = _integer(getattr(raw, "seat_no_count", None))
-            status = self._session.ticket_status.get((str(reference), _raw_key(raw)))
-            if seats == 1 and status is not None:
+            seats = _passenger_count(getattr(raw, "seat_no_count", None))
+            pnr = self._session.ticket_status.get((str(reference), _raw_key(raw)))
+            if seats == 1 and pnr is not None:
                 kind = "seated"
             else:
                 raise AmbiguousReservation("Korail ticket seating status is unavailable")
@@ -572,7 +574,7 @@ class KorailProvider:
                     getattr(raw, "standing_no_count", None),
                 )
             code = str(status[0]).lstrip("0")
-            seats, standing = status[1:]
+            seats, standing = map(_passenger_count, status[1:])
             if code == "8" and seats == 1 and standing == 0:
                 kind = "waitlist"
                 deadline = None
@@ -593,6 +595,7 @@ class KorailProvider:
             price=_integer(getattr(raw, "price", None)),
             paid=paid,
             kind=kind,
+            pnr=pnr,
         )
 
     def _standby_reference(self) -> str | None:
@@ -794,6 +797,14 @@ def _deadline(date: str | None, clock: str | None) -> str | None:
 
 def _integer(value) -> int | None:
     return int(value) if value not in (None, "") else None
+
+
+def _passenger_count(value) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]*", value):
+        return int(value)
+    return None
 
 
 def _record_key(raw: dict) -> str:

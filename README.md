@@ -39,7 +39,12 @@ Unofficial interface; may conflict with Korail's terms of service. Details are i
 `korail-watch demo` simulates a successful reservation. Replay a lost reply after
 a confirmed hold with `korail-watch demo --scenario lost-response`, or an
 unconfirmed write with `korail-watch demo --scenario unknown-write`. Each run
-uses temporary state and simulated Korail and Telegram clients.
+uses temporary state and a fake provider and notifier.
+
+| Fault scenario | Expected result |
+| --- | --- |
+| `korail-watch demo --scenario blocked-preflight` | `blocked` before any reservation write |
+| `korail-watch demo --scenario different-pnr` | `payment-pending` after restart with a paid ticket for the same train under another booking reference |
 
 ## Documentation
 
@@ -48,7 +53,10 @@ Install, configuration, usage, and recovery steps are in the [operator guide](DE
 ## Development
 
 ```sh
+python -m pip install .
 python -m unittest discover -v
+ruff check .
+sh -n scripts/launchd.sh
 ```
 
 CI runs the offline suite on Python 3.11 and 3.13.

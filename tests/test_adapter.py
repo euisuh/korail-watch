@@ -1091,6 +1091,15 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(AmbiguousReservation):
             adapter.tickets()
 
+    def test_reservation_passenger_counts_reject_noncanonical_values(self):
+        for count in (True, 1.0, 1.5, "01", "+1", " 1", "１"):
+            with self.subTest(count=count):
+                adapter = provider()
+                raw = RawReservation()
+                raw.seat_no_count = count
+                with self.assertRaises(AmbiguousReservation):
+                    adapter._hold(raw, paid=False)
+
     def test_pinned_sdk_paid_segments_share_reference_and_preserve_each_route(self):
         import korail2
 
@@ -1155,6 +1164,7 @@ class ProviderTests(unittest.TestCase):
             [hold.train.key for hold in holds],
         )
         self.assertTrue(all(hold.paid for hold in holds))
+        self.assertEqual(["paid-pnr-1", "paid-pnr-1"], [hold.pnr for hold in holds])
         self.assertTrue(all(hold.kind == "seated" for hold in holds))
         self.assertEqual(2, len(adapter._session.ticket_status))
 
@@ -1322,6 +1332,8 @@ class ProviderTests(unittest.TestCase):
         cases["group"]["reservation_list"][0]["ticket_list"][0]["train_info"][0][
             "h_seat_cnt"
         ] = "2"
+        for count in (True, 1.0, 1.5, "01", "+1", " 1", "１"):
+            cases[f"invalid-count-{count!r}"] = ticket_list_payload(ticket_row(h_seat_cnt=count))
         cases["multi-leg"] = copy.deepcopy(base)
         cases["multi-leg"]["reservation_list"][0]["ticket_list"][0]["train_info"].append(
             ticket_row(h_trn_no="002")

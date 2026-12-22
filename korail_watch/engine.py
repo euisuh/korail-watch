@@ -56,6 +56,7 @@ def _hold_data(hold: Hold) -> dict:
         "price": hold.price,
         "paid": hold.paid,
         "kind": hold.kind,
+        "pnr": hold.pnr,
     }
 
 
@@ -70,6 +71,7 @@ def _hold_from_data(data: dict) -> Hold:
         price=data.get("price"),
         paid=data.get("paid", False),
         kind=data.get("kind", "seated"),
+        pnr=data.get("pnr"),
     )
 
 
@@ -77,6 +79,14 @@ def _same_train(left: Train, right: Train) -> bool:
     # Reconciliation objects do not carry live seat-availability flags.
     fields = ("key", "date", "departure", "arrival", "dep_time", "arr_time")
     return all(getattr(left, field) == getattr(right, field) for field in fields)
+
+
+def _pays_hold(ticket: Hold, hold: Hold) -> bool:
+    return (
+        ticket.paid
+        and ticket.pnr == (hold.pnr or hold.reference)
+        and _same_train(ticket.train, hold.train)
+    )
 
 
 def _canonical_service(train: Train) -> tuple[str, str, str] | None:
@@ -536,7 +546,7 @@ def _reconcile_continuous(db: sqlite3.Connection, trip: Trip, provider) -> str |
     if existing.kind == "waitlist":
         _preserve_queue_unknown(db, _hold_data(existing), remote, "existing-waitlist-unverified")
         return "ambiguous"
-    paid_existing = next((hold for hold in paid if _same_train(hold.train, existing.train)), None)
+    paid_existing = next((hold for hold in paid if _pays_hold(hold, existing)), None)
     if paid_existing:
         _confirm_paid_overlap(db, existing, paid_existing)
     else:
@@ -604,7 +614,7 @@ def _monitor_hold(
             _drain_queue_outbox(db, notifier)
             return "ambiguous"
 
-        paid_current = next((item for item in paid if _same_train(item.train, held.train)), None)
+        paid_current = next((item for item in paid if _pays_hold(item, held)), None)
         unpaid = [item for item in remote if not item.paid]
         current = next(
             (item for item in unpaid if item.reference == held.reference),
@@ -739,7 +749,7 @@ def _monitor_queue(
             _drain_queue_outbox(db, notifier)
             return "ambiguous"
         unpaid = [hold for hold in remote if not hold.paid]
-        paid_current = next((hold for hold in paid if _same_train(hold.train, original.train)), None)
+        paid_current = next((hold for hold in paid if _pays_hold(hold, original)), None)
         current = next((hold for hold in unpaid if hold.reference == queued["reference"]), None)
         other_unpaid = [hold for hold in unpaid if hold is not current]
         if other_unpaid:
@@ -831,7 +841,7 @@ def _reconcile(
                     (
                         hold
                         for hold in remote
-                        if hold.paid and _same_train(hold.train, exact.train)
+                        if _pays_hold(hold, exact)
                     ),
                     None,
                 )
@@ -853,7 +863,7 @@ def _reconcile(
                     (
                         hold
                         for hold in remote
-                        if hold.paid and _same_train(hold.train, exact.train)
+                        if _pays_hold(hold, exact)
                     ),
                     None,
                 )
@@ -895,7 +905,7 @@ def _reconcile(
             (
                 hold
                 for hold in remote
-                if hold.paid and _same_train(hold.train, matching.train)
+                if _pays_hold(hold, matching)
             ),
             None,
         )
@@ -950,14 +960,12 @@ def _attempt(
                 if not remaining:
                     return "cutoff"
                 time.sleep(min(delay, remaining))
+        if preflight and preflight != "paid-excluded":
+            return preflight
         if _past_cutoff(trip):
             return "cutoff"
-        if not trip.matches(train):
+        if preflight == "paid-excluded" or not trip.matches(train):
             return None
-        if preflight == "paid-excluded":
-            return None
-        if preflight:
-            return preflight
         attempt_id = uuid.uuid4().hex
         intent = {
             "train": _train_data(train),
@@ -1342,6 +1350,7 @@ def run(
     max_cycles: int | None = None,
     continuous: bool = False,
     on_start: Callable[[], None] | None = None,
+    before_scan: Callable[[], None] | None = None,
 ) -> str:
     """Initialize under the state lock, reconcile, and scan for an unpaid hold."""
     if not isinstance(trip, Trip):
@@ -1465,6 +1474,9 @@ def run(
                         continue
                     return result
 
+                if before_scan is not None:
+                    before_scan()
+                    before_scan = None
                 result = _search(
                     db,
                     trip,
@@ -1543,9 +1555,12 @@ def status(state_dir: Path) -> dict:
         }
 
 
+DEMO_SCENARIOS = ("success", "lost-response", "unknown-write", "blocked-preflight", "different-pnr")
+
+
 def demo(state_dir: Path, scenario: str = "success") -> str:
     """Exercise the armed path entirely offline."""
-    if scenario not in {"success", "lost-response", "unknown-write"}:
+    if scenario not in DEMO_SCENARIOS:
         raise ValueError("unknown simulation scenario")
     tomorrow = _now().date() + timedelta(days=1)
     trip = Trip(tomorrow.isoformat(), "12:00", "18:00", ("서울", "용산", "수서"), ("대전", "서대전"))
@@ -1553,21 +1568,28 @@ def demo(state_dir: Path, scenario: str = "success") -> str:
 
     class Provider:
         hold = None
+        searched = False
 
         def reservations(self):
+            if scenario == "blocked-preflight" and self.searched:
+                raise BlockedError()
             return [self.hold] if self.hold else []
 
         def tickets(self):
+            if scenario == "different-pnr" and self.hold:
+                return [Hold("SIMULATED-TICKET", train, None, 0, paid=True, pnr="OTHER")]
             return []
 
         def search(self, _trip, departure, arrival, after):
+            self.searched = True
             return [train] if (departure, arrival, after) == ("서울", "대전", "12:00:00") else []
 
         def reserve(self, selected, seat_class, adults):
             assert selected is train and seat_class == "general" and adults == 1
+            assert self.hold is None and scenario != "blocked-preflight"
             if scenario == "unknown-write":
                 raise AmbiguousReservation()
-            self.hold = Hold("DEMO", train, None, 0)
+            self.hold = Hold("DEMO", train, f"{trip.date}T12:15:00+09:00", 0)
             if scenario == "lost-response":
                 raise AmbiguousReservation()
             return self.hold
@@ -1576,4 +1598,8 @@ def demo(state_dir: Path, scenario: str = "success") -> str:
         def send(self, text):
             assert "DEMO" in text
 
-    return run(trip, Provider(), Notifier(), state_dir, armed=True, once=True)
+    provider, notifier = Provider(), Notifier()
+    result = run(trip, provider, notifier, state_dir, armed=True, once=True)
+    if scenario == "different-pnr" and result == "reserved":
+        return run(trip, provider, notifier, state_dir, armed=True, once=True, continuous=True)
+    return result

@@ -108,6 +108,7 @@ class Hold:
     price: int | None
     paid: bool = False
     kind: str = "seated"
+    pnr: str | None = None
 
     def __post_init__(self) -> None:
         if not self.reference:
@@ -125,6 +126,8 @@ class Hold:
             raise ValueError("price must be a non-negative integer")
         if type(self.paid) is not bool:
             raise ValueError("paid must be boolean")
+        if self.pnr is not None and (not isinstance(self.pnr, str) or not self.pnr.strip()):
+            raise ValueError("provider PNR must be a non-empty string")
         if self.kind not in {"seated", "standing", "mixed", "waitlist"}:
             raise ValueError("hold kind is invalid")
         if self.kind == "waitlist" and self.deadline is not None:

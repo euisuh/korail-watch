@@ -54,11 +54,14 @@ waitlist while seeking alternatives through the trip cutoff.
 Paid exclusions retain every validated segment on the requested date. A new
 candidate is excluded by exact journey identity or by overlapping a paid segment
 on the same validated canonical train service; legacy keys remain exact-match
-only. Segment overlap is never evidence to mark a hold paid or clear durable
-state, and it does not add transfer-booking support.
+only. Settling a known hold or waitlist requires both the same provider PNR
+(booking reference) and the exact train segment. The paid ticket's sale
+reference and PNR are redacted from CLI status.
 The one-unpaid policy relies on refreshed account snapshots rather than a
 provider-wide lock against simultaneous manual reservations. Unexpected extra
 unpaid records, authentication blocks, or unknown state stop for operator review.
+Reconcile durable holds and waitlists before the startup Telegram message.
+Successful delivery of that message is required before a fresh scan.
 Telegram failures must not trigger another hold. Keep notification pending and
 retry independently with bounded backoff. Include actual provider payment
 deadline, or clearly say unavailable and request immediate app check. Never

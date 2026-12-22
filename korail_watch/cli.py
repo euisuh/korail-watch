@@ -107,6 +107,8 @@ def provider_interval(path: Path) -> float:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .engine import DEMO_SCENARIOS
+
     parser = argparse.ArgumentParser(prog="korail-watch")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -132,7 +134,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("notify-test", help="send a Telegram test message")
     demo_parser = commands.add_parser("demo", help="run the offline demonstration")
     demo_parser.add_argument(
-        "--scenario", choices=("success", "lost-response", "unknown-write"), default="success"
+        "--scenario", choices=DEMO_SCENARIOS, default="success"
     )
     return parser
 
@@ -146,8 +148,10 @@ def _status_for_display(value):
         return [_status_for_display(item) for item in value]
     if isinstance(value, dict):
         displayed = {key: _status_for_display(item) for key, item in value.items()}
-        if value.get("paid") is True and "reference" in value:
-            displayed["reference"] = "[redacted]"
+        if value.get("paid") is True:
+            for key in ("reference", "pnr"):
+                if value.get(key) is not None:
+                    displayed[key] = "[redacted]"
         return displayed
     return value
 
@@ -214,6 +218,8 @@ def _execute(args: argparse.Namespace) -> str:
     def start():
         provider.login()
         _warn_unsupported(trip, provider)
+
+    def announce_scan():
         if armed:
             notifier.send(f"Korail Watch is armed and starting{mode}.")
             print(f"Armed watch started{mode}; Ctrl-C stops it.", flush=True)
@@ -230,6 +236,7 @@ def _execute(args: argparse.Namespace) -> str:
         once=not armed,
         continuous=armed and args.continuous,
         on_start=start,
+        before_scan=announce_scan,
     )
 
 
