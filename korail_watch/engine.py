@@ -509,7 +509,7 @@ def _preserve_account_unknown(db: sqlite3.Connection, reason: str, remote: list[
         db.execute(
             "INSERT OR REPLACE INTO outbox(id, payload) VALUES (1, ?)",
             (
-                f"Korail continuous watch stopped ({reason}). {explanation} Check the official "
+                f"Korail watch stopped ({reason}). {explanation} Check the official "
                 "Korail app and the private diagnostics.jsonl file. No new booking will be attempted.",
             ),
         )
@@ -561,6 +561,40 @@ def _continuous_preflight(db: sqlite3.Connection, trip: Trip, provider, train: T
     return "paid-excluded" if _paid_train(db, train) else None
 
 
+def _resume_single_hold(db: sqlite3.Connection, local: dict, provider, notifier, *, wait: bool) -> str:
+    if notifier is None or not db.execute("SELECT 1 FROM outbox").fetchone():
+        return "existing-hold"
+    if _get(db, "paid_overlap"):
+        _drain_outbox(db, notifier, wait=wait)
+        return "existing-hold"
+
+    held = _hold_from_data(local)
+    try:
+        remote = _remote_holds(provider)
+    except BlockedError:
+        return "blocked"
+    except TransientError:
+        return "payment-incomplete"
+    except Exception:
+        return "ambiguous"
+
+    paid = next((item for item in remote if _pays_hold(item, held)), None)
+    current = any(
+        not item.paid and item.reference == held.reference
+        and _same_train(item.train, held.train) and item.kind == held.kind
+        for item in remote
+    )
+    if paid:
+        if not current:
+            _confirm(db, paid)
+            _drain_outbox(db, notifier, wait=wait)
+            return "existing-ticket"
+        _confirm_paid_overlap(db, held, paid, continuous=False)
+    if current:
+        _drain_outbox(db, notifier, wait=wait)
+    return "existing-hold"
+
+
 def _monitor_hold(
     db: sqlite3.Connection,
     trip: Trip,
@@ -584,7 +618,6 @@ def _monitor_hold(
     while True:
         if _past_cutoff(trip):
             return "cutoff"
-        _drain_queue_outbox(db, notifier)
         try:
             remote = _remote_holds(provider)
         except BlockedError:
@@ -651,8 +684,7 @@ def _monitor_hold(
                             "waiting for the unpaid reservation record to clear before continuing.",
                         ),
                     )
-            if paid_current:
-                _drain_queue_outbox(db, notifier)
+            _drain_queue_outbox(db, notifier)
             if not wait:
                 return "payment-pending"
             time.sleep(30.0)
@@ -832,47 +864,42 @@ def _reconcile(
 
     if intent:
         intended = Train(**intent["train"])
-        exact = next((hold for hold in remote if _same_train(hold.train, intended)), None)
+        unpaid = [hold for hold in remote if not hold.paid]
+        exact = [hold for hold in remote if _same_train(hold.train, intended)]
+        if len(unpaid) > 1 or (unpaid and not _same_train(unpaid[0].train, intended)):
+            _preserve_mismatch(db, unpaid[-1])
+            return "ambiguous"
+
         if exact:
+            candidate = unpaid[0] if unpaid else exact[0]
+            paid = [hold for hold in exact if hold.paid]
+            if len(paid) > 1 or (unpaid and paid and not _pays_hold(paid[0], candidate)):
+                _preserve_mismatch(db, candidate)
+                return "ambiguous"
+
             requested = intent.get("kind", intent.get("seat_class"))
             expected = "seated" if requested in ("general", "special") else requested
-            if requested == "waitlist" and exact.kind != "waitlist":
-                paid_exact = next(
-                    (
-                        hold
-                        for hold in remote
-                        if _pays_hold(hold, exact)
-                    ),
-                    None,
-                )
-                if not exact.paid and paid_exact:
-                    _confirm_paid_overlap(db, exact, paid_exact, continuous=continuous)
-                else:
-                    _confirm(db, exact)
-                return "allocated"
-            if requested == "waitlist" and exact.kind == "waitlist":
+            if requested == "waitlist" and candidate.kind == "waitlist":
                 _preserve_queue_unknown(
                     db,
-                    _hold_data(exact),
+                    _hold_data(candidate),
                     remote,
                     "waitlist-followup-unproven",
                 )
                 return "ambiguous"
-            if exact.kind == expected or (requested == "standing" and exact.kind == "seated"):
-                paid_exact = next(
-                    (
-                        hold
-                        for hold in remote
-                        if _pays_hold(hold, exact)
-                    ),
-                    None,
-                )
-                if not exact.paid and paid_exact:
-                    _confirm_paid_overlap(db, exact, paid_exact, continuous=continuous)
+            if (
+                requested == "waitlist"
+                or candidate.kind == expected
+                or (requested == "standing" and candidate.kind == "seated")
+            ):
+                if unpaid and paid:
+                    _confirm_paid_overlap(db, candidate, paid[0], continuous=continuous)
                 else:
-                    _confirm(db, exact)
-                return "existing-ticket" if exact.paid else "existing-hold"
-            _preserve_mismatch(db, exact)
+                    _confirm(db, candidate)
+                if requested == "waitlist":
+                    return "allocated"
+                return "existing-ticket" if candidate.paid else "existing-hold"
+            _preserve_mismatch(db, candidate)
             return "ambiguous"
         matching = next((hold for hold in remote if _matches_trip(trip, hold.train)), None)
         if matching:
@@ -1018,16 +1045,20 @@ def _attempt(
             )
             continue
         except BlockedError as exc:
-            result = _reconcile(db, trip, provider, continuous=continuous)
+            _preserve_account_unknown(db, "reservation-blocked", [])
+            try:
+                _reconcile(db, trip, provider, continuous=continuous)
+            finally:
+                _preserve_account_unknown(db, "reservation-blocked", [])
             diagnostics.event(
                 "reservation.stop",
                 operation="reserve",
                 stage="reconcile",
-                outcome=result or "blocked",
+                outcome="blocked",
                 error_type=type(exc).__name__,
                 attempt_id=attempt_id,
             )
-            return result or "blocked"
+            return "blocked"
         except Exception as exc:
             result = _reconcile(db, trip, provider, continuous=continuous)
             diagnostics.event(
@@ -1373,10 +1404,15 @@ def run(
                 local = _get(db, "hold")
                 queue = _get(db, "queue")
                 queue_active = bool(queue or (local and local.get("kind", "seated") == "waitlist"))
-                if continuous or queue_active:
-                    _drain_queue_outbox(db, notifier)
-                else:
-                    _drain_outbox(db, notifier, wait=armed and not once)
+                stop = _get(db, "reconciliation_unknown")
+                if stop and stop.get("reason") == "reservation-blocked":
+                    return "blocked"
+                seated_hold = local and not queue_active and not local.get("paid")
+                if not seated_hold:
+                    if continuous or queue_active:
+                        _drain_queue_outbox(db, notifier)
+                    else:
+                        _drain_outbox(db, notifier, wait=armed and not once)
 
                 if continuous:
                     durable_unknown = (
@@ -1403,7 +1439,9 @@ def run(
                             trip=trip,
                         )
                     elif not continuous:
-                        return "existing-ticket" if local.get("paid") else "existing-hold"
+                        if local.get("paid"):
+                            return "existing-ticket"
+                        return _resume_single_hold(db, local, provider, notifier, wait=armed and not once)
                     elif local.get("paid"):
                         try:
                             _record_paid(db, [_hold_from_data(local)], continuing=True, clear_hold=True)
@@ -1555,7 +1593,10 @@ def status(state_dir: Path) -> dict:
         }
 
 
-DEMO_SCENARIOS = ("success", "lost-response", "unknown-write", "blocked-preflight", "different-pnr")
+DEMO_SCENARIOS = (
+    "success", "lost-response", "unknown-write", "blocked-preflight", "different-pnr",
+    "crash-before-write", "crash-after-write", "blocked-after-write",
+)
 
 
 def demo(state_dir: Path, scenario: str = "success") -> str:
@@ -1566,9 +1607,13 @@ def demo(state_dir: Path, scenario: str = "success") -> str:
     trip = Trip(tomorrow.isoformat(), "12:00", "18:00", ("서울", "용산", "수서"), ("대전", "서대전"))
     train = Train("demo", trip.date, "서울", "대전", "12:30", "13:30", True, True)
 
+    class SimulatedCrash(BaseException):
+        pass
+
     class Provider:
         hold = None
         searched = False
+        writes = 0
 
         def reservations(self):
             if scenario == "blocked-preflight" and self.searched:
@@ -1586,20 +1631,46 @@ def demo(state_dir: Path, scenario: str = "success") -> str:
 
         def reserve(self, selected, seat_class, adults):
             assert selected is train and seat_class == "general" and adults == 1
-            assert self.hold is None and scenario != "blocked-preflight"
+            assert self.writes == 0 and scenario != "blocked-preflight"
+            self.writes += 1
+            if scenario == "crash-before-write":
+                raise SimulatedCrash
             if scenario == "unknown-write":
                 raise AmbiguousReservation()
             self.hold = Hold("DEMO", train, f"{trip.date}T12:15:00+09:00", 0)
             if scenario == "lost-response":
                 raise AmbiguousReservation()
+            if scenario == "crash-after-write":
+                raise SimulatedCrash
+            if scenario == "blocked-after-write":
+                raise BlockedError()
             return self.hold
 
     class Notifier:
         def send(self, text):
-            assert "DEMO" in text
+            if scenario == "blocked-after-write" and "payment deadline" in text:
+                raise RuntimeError("simulation sent payment instructions after a security stop")
 
     provider, notifier = Provider(), Notifier()
-    result = run(trip, provider, notifier, state_dir, armed=True, once=True)
+    continuous = scenario == "blocked-after-write"
+    try:
+        result = run(trip, provider, notifier, state_dir, armed=True, once=True, continuous=continuous)
+    except SimulatedCrash:
+        snapshot = status(state_dir)
+        if not snapshot["intent"] or snapshot["hold"]:
+            raise RuntimeError("simulation lost the pending write intent")
+        result = run(trip, provider, notifier, state_dir, armed=True, once=True)
     if scenario == "different-pnr" and result == "reserved":
-        return run(trip, provider, notifier, state_dir, armed=True, once=True, continuous=True)
+        result = run(trip, provider, notifier, state_dir, armed=True, once=True, continuous=True)
+    if continuous:
+        restarted = run(trip, provider, notifier, state_dir, armed=True, once=True, continuous=True)
+        if restarted != "blocked":
+            raise RuntimeError("simulation lost the durable security stop")
+    snapshot = status(state_dir)
+    if provider.writes != (0 if scenario == "blocked-preflight" else 1):
+        raise RuntimeError("simulation dispatched an unexpected number of writes")
+    if (provider.hold is not None) != (snapshot["hold"] is not None):
+        raise RuntimeError("simulation failed to reconcile the provider hold")
+    if scenario in {"unknown-write", "crash-before-write"} and not snapshot["intent"]:
+        raise RuntimeError("simulation cleared an unconfirmed intent")
     return result

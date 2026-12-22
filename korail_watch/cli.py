@@ -144,16 +144,32 @@ def _state_dir(value: Path | None) -> Path:
 
 
 def _status_for_display(value):
-    if isinstance(value, list):
-        return [_status_for_display(item) for item in value]
-    if isinstance(value, dict):
-        displayed = {key: _status_for_display(item) for key, item in value.items()}
-        if value.get("paid") is True:
-            for key in ("reference", "pnr"):
-                if value.get(key) is not None:
-                    displayed[key] = "[redacted]"
-        return displayed
-    return value
+    paid_references = set()
+
+    def collect(item):
+        if isinstance(item, list):
+            for entry in item:
+                collect(entry)
+        elif isinstance(item, dict):
+            if item.get("paid") is True:
+                for key in ("reference", "pnr"):
+                    reference = item.get(key)
+                    if isinstance(reference, str):
+                        paid_references.add(reference)
+            for entry in item.values():
+                collect(entry)
+
+    def redact(item):
+        if isinstance(item, list):
+            return [redact(entry) for entry in item]
+        if isinstance(item, dict):
+            return {key: redact(entry) for key, entry in item.items()}
+        if isinstance(item, str) and item in paid_references:
+            return "[redacted]"
+        return item
+
+    collect(value)
+    return redact(value)
 
 
 def _warn_unsupported(trip, provider) -> None:
@@ -226,7 +242,7 @@ def _execute(args: argparse.Namespace) -> str:
         else:
             print("Read-only check started; scanning the full configured window at the safe request rate.", flush=True)
 
-    provider = KorailProvider(interval=provider_interval(args.config))
+    provider = KorailProvider(interval=provider_interval(args.config), allow_standing=trip.allow_standing)
     return run(
         trip,
         provider,

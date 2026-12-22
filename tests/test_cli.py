@@ -372,6 +372,20 @@ esac
         self.assertNotIn("nested-paid-secret", displayed)
         self.assertNotIn("private-pnr", displayed)
 
+    def test_status_redacts_paid_references_from_unpaid_overlaps(self):
+        snapshot = {
+            "hold": {"reference": "private-pnr", "paid": False},
+            "paid_tickets": [{"reference": "sale-id", "paid": True, "pnr": "private-pnr"}],
+            "expiry_absence": {"reference": "private-pnr"},
+            "evidence": [{"hold_reference": "private-pnr"}, {"pnr": "sale-id", "paid": False}],
+        }
+        output = StringIO()
+        with patch("korail_watch.engine.status", return_value=snapshot), redirect_stdout(output):
+            self.assertEqual(0, cli.main(["status"]))
+        self.assertEqual(6, output.getvalue().count("[redacted]"))
+        self.assertNotIn("private-pnr", output.getvalue())
+        self.assertNotIn("sale-id", output.getvalue())
+
     def test_network_commands_do_not_login_or_notify_when_locked(self):
         from korail_watch.engine import _lock
 
@@ -425,6 +439,9 @@ esac
             ("unknown-write", "ambiguous"),
             ("blocked-preflight", "blocked"),
             ("different-pnr", "payment-pending"),
+            ("crash-before-write", "ambiguous"),
+            ("crash-after-write", "existing-hold"),
+            ("blocked-after-write", "blocked"),
         ):
             with self.subTest(scenario=scenario), patch(
                 "socket.socket.connect", side_effect=AssertionError("network")

@@ -567,6 +567,49 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(trip(), second, Notifier(), self.state, armed=True, once=True), "ambiguous")
         self.assertEqual(second.reserve_calls, [])
 
+    def test_pending_intent_rejects_conflicting_unpaid_records(self):
+        selected = train()
+
+        class Crash(Provider):
+            def reserve(self, *_args):
+                raise KeyboardInterrupt
+
+        exact = Hold("EXACT", selected, None, None)
+        for conflict in (
+            Hold("DUPLICATE", selected, None, None),
+            Hold("OTHER", train(key="other"), None, None),
+        ):
+            for records in ([exact, conflict], [conflict, exact]):
+                with self.subTest(conflict=conflict.reference, first=records[0].reference):
+                    state = self.state / f"{conflict.reference}-{records[0].reference}"
+                    with self.assertRaises(KeyboardInterrupt):
+                        run(trip(), Crash([selected]), Notifier(), state, armed=True, once=True)
+                    provider = Provider([selected])
+                    provider.remote = records
+                    self.assertEqual("ambiguous", run(trip(), provider, Notifier(), state, armed=True, once=True))
+                    snapshot = status(state)
+                    self.assertIsNotNone(snapshot["intent"])
+                    self.assertIsNone(snapshot["hold"])
+                    self.assertEqual([], provider.reserve_calls)
+
+    def test_confirmed_write_cannot_mask_security_stop(self):
+        class BlockAfterWrite(Provider):
+            def reserve(self, *args):
+                super().reserve(*args)
+                raise BlockedError
+
+        provider = BlockAfterWrite([train(), train(key="later", dep_time="14:00")])
+        notifier = Notifier()
+        options = {"armed": True, "continuous": True, "max_cycles": 1}
+        self.assertEqual("blocked", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual("blocked", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual(1, len(provider.reserve_calls))
+        snapshot = status(self.state)
+        self.assertEqual("R1", snapshot["hold"]["reference"])
+        self.assertEqual("reservation-blocked", snapshot["reconciliation_unknown"]["reason"])
+        self.assertTrue(notifier.messages)
+        self.assertFalse(any("payment deadline" in message for message in notifier.messages))
+
     def test_crash_after_provider_write_reconciles_availability_independent_identity(self):
         selected = train()
         reconciled = Hold("R3", train(general=False, special=False), None, None)
@@ -1922,6 +1965,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(trip(), safe_later, Notifier(), self.state, armed=True, once=True), "ambiguous")
         self.assertEqual(safe_later.calls, [])
         self.assertEqual(safe_later.reserve_calls, [])
+
+    def test_restart_reconciles_payment_before_retrying_notification(self):
+        for continuous in (False, True):
+            for overlap in (False, True):
+                with self.subTest(continuous=continuous, overlap=overlap):
+                    state = self.state / f"payment-{continuous}-{overlap}"
+                    selected = train()
+                    provider = Provider([selected])
+                    failed = Notifier(TransientError(retry_after=1))
+                    options = {"armed": True, "once": True, "continuous": continuous}
+                    self.assertEqual("reserved", run(trip(), provider, failed, state, **options))
+                    provider.paid = [Hold("SALE", selected, None, None, paid=True, pnr="R1")]
+                    if not overlap:
+                        provider.remote = []
+                    notifier = Notifier()
+                    now = datetime(2099, 9, 24, 12, 0, tzinfo=KST)
+                    with patch("korail_watch.engine._now", return_value=now):
+                        run(trip(), provider, notifier, state, **options)
+                    self.assertEqual(1, len(notifier.messages))
+                    self.assertIn("payment", notifier.messages[0])
+                    self.assertNotIn("payment deadline", notifier.messages[0])
+                    self.assertEqual(1, len(provider.reserve_calls))
 
     def test_notification_failure_cannot_trigger_another_hold(self):
         provider = Provider([train()])

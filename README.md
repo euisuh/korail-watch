@@ -36,15 +36,25 @@ Unofficial interface; may conflict with Korail's terms of service. Details are i
 
 ## Offline simulator
 
-`korail-watch demo` simulates a successful reservation. Replay a lost reply after
-a confirmed hold with `korail-watch demo --scenario lost-response`, or an
-unconfirmed write with `korail-watch demo --scenario unknown-write`. Each run
-uses temporary state and a fake provider and notifier.
+`korail-watch demo` runs the reservation engine with a simulated railway provider,
+a simulated notifier, and temporary SQLite state. Run any fault with
+`korail-watch demo --scenario <name>`.
 
-| Fault scenario | Expected result |
+| Scenario | Expected result |
 | --- | --- |
-| `korail-watch demo --scenario blocked-preflight` | `blocked` before any reservation write |
-| `korail-watch demo --scenario different-pnr` | `payment-pending` after restart with a paid ticket for the same train under another booking reference |
+| `success` | `reserved` after one successful write |
+| `lost-response` | `existing-hold` after a successful write loses its reply |
+| `unknown-write` | `ambiguous` with the pending intent retained |
+| `blocked-preflight` | `blocked` before dispatch |
+| `different-pnr` | `payment-pending` when a paid ticket belongs to a different booking |
+| `crash-before-write` | `ambiguous` after restart with a persisted intent and no provider hold |
+| `crash-after-write` | `existing-hold` after restart recovers the provider hold |
+| `blocked-after-write` | `blocked` even after recovering the hold and restarting |
+
+The simulator checks dispatch counts, hold recovery, pending intents, and
+persistence of the security stop. It exercises the provider interface shared by
+railway adapters. For offline adapter coverage, implement the same reservation,
+ticket, search, and reserve methods with fixture data.
 
 ## Documentation
 

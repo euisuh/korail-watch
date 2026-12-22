@@ -425,10 +425,11 @@ tail -f "$HOME/Library/Application Support/korail-watch/state/diagnostics.jsonl"
 In continuous mode, status also retains paid-ticket exclusions and the archive
 of expired holds with their verification evidence. These records prevent the
 same journey or an uncertain expiry from creating a duplicate. Do not edit or
-delete them to force a retry.
+delete them to force a retry. Status redacts paid references and PNRs wherever
+the same identifiers appear, including overlapping unpaid records.
 
 A waitlist notification does not mean a seat is allocated and never asks for
-payment. When Korail allocates the queue entry, the watcher records a hold and
+payment. Waitlist requests permit standing only when `allow_standing` is enabled. When Korail allocates the queue entry, the watcher records a hold and
 sends a new notification. Only then should you open the official Korail app and
 pay before the provider's actual deadline. If the allocated hold has no deadline,
 check the app immediately. The program never invents a payment window and never
@@ -438,7 +439,11 @@ pays for you.
 
 State is stored under
 `~/Library/Application Support/korail-watch/state`. A crash or uncertain
-reservation response leaves an unresolved intent and stops new reservations.
+reservation response leaves an unresolved intent and stops new reservations. Reconciliation clears
+the intent only when the account records identify a unique, conflict-free
+outcome. A security block during dispatch persists across restarts, even when
+the account confirms the reservation. On restart, the watcher checks provider
+records before retrying a pending payment reminder.
 Run `korail-watch status`, then inspect reservations and tickets in the official
 Korail app before taking further action. An empty app view alone is not proof
 that an uncertain write failed. Pause before manual booking or changing the trip,

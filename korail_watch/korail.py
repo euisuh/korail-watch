@@ -273,11 +273,12 @@ class _PacedSession(requests.Session):
 class KorailProvider:
     supported_modes = frozenset(("waitlist", "standing"))
 
-    def __init__(self, interval: float = 5.0, timeout: float = 15.0):
+    def __init__(self, interval: float = 5.0, timeout: float = 15.0, *, allow_standing: bool = False):
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.interval = max(5.0, float(interval))
         self.timeout = float(timeout)
+        self._allow_standing = allow_standing is True
         self._client = None
         self._sdk = None
         self._session = _PacedSession(self.interval, self.timeout)
@@ -362,7 +363,7 @@ class KorailProvider:
                 # exact h_wait_rsv_flg=9 search flag, so pin the evidenced job id.
                 overrides = {
                     "txtJobId": "1102",
-                    "txtStndFlg": "Y" if train.standing else "N",
+                    "txtStndFlg": "Y" if self._allow_standing and train.standing else "N",
                 }
             elif seat_class == "standing":
                 overrides = {"txtStndFlg": "Y"}

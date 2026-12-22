@@ -8,6 +8,7 @@ import types
 import unittest
 import urllib.error
 import urllib.parse
+from dataclasses import replace
 from unittest.mock import patch
 
 import requests
@@ -696,6 +697,26 @@ class ProviderTests(unittest.TestCase):
         raw.reservation_type_code = None
         with self.assertRaises(AmbiguousReservation):
             provider(client).reservations()
+
+    def test_waitlist_standing_flag_requires_opt_in(self):
+        class WaitTrain(RawTrain):
+            wait_reserve_flag = 9
+
+        for consent, flag in ((False, "N"), (True, "Y")):
+            with self.subTest(consent=consent):
+                adapter = KorailProvider(allow_standing=consent)
+                client = FakeClient()
+                adapter._sdk, adapter._client = SDK, client
+                reservation_snapshot(adapter, client)
+                selected = replace(adapter._train(WaitTrain()), standing=True)
+
+                def inspect_request(*args, **kwargs):
+                    self.assertEqual(flag, adapter._session.reservation_overrides["txtStndFlg"])
+                    raise _SoldOut()
+
+                client.reserve = inspect_request
+                with self.assertRaises(SoldOut):
+                    adapter.reserve(selected, "waitlist", 1)
 
     def test_waitlist_uses_1102_followup_and_preserves_stale_seat_intent(self):
         class WaitTrain(RawTrain):
