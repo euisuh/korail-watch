@@ -567,6 +567,85 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(trip(), second, Notifier(), self.state, armed=True, once=True), "ambiguous")
         self.assertEqual(second.reserve_calls, [])
 
+    def test_pending_intent_rejects_conflicting_unpaid_records(self):
+        selected = train()
+
+        class Crash(Provider):
+            def reserve(self, *_args):
+                raise KeyboardInterrupt
+
+        exact = Hold("EXACT", selected, None, None)
+        for conflict in (
+            Hold("DUPLICATE", selected, None, None),
+            Hold("OTHER", train(key="other"), None, None),
+        ):
+            for records in ([exact, conflict], [conflict, exact]):
+                with self.subTest(conflict=conflict.reference, first=records[0].reference):
+                    state = self.state / f"{conflict.reference}-{records[0].reference}"
+                    with self.assertRaises(KeyboardInterrupt):
+                        run(trip(), Crash([selected]), Notifier(), state, armed=True, once=True)
+                    provider = Provider([selected])
+                    provider.remote = records
+                    self.assertEqual("ambiguous", run(trip(), provider, Notifier(), state, armed=True, once=True))
+                    snapshot = status(state)
+                    self.assertIsNotNone(snapshot["intent"])
+                    self.assertIsNone(snapshot["hold"])
+                    self.assertEqual([], provider.reserve_calls)
+
+    def test_confirmed_write_cannot_mask_security_stop(self):
+        class BlockAfterWrite(Provider):
+            def reserve(self, *args):
+                super().reserve(*args)
+                raise BlockedError
+
+        provider = BlockAfterWrite([train(), train(key="later", dep_time="14:00")])
+        notifier = Notifier()
+        options = {"armed": True, "continuous": True, "max_cycles": 1}
+        self.assertEqual("blocked", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual("blocked", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual(1, len(provider.reserve_calls))
+        snapshot = status(self.state)
+        self.assertEqual("R1", snapshot["hold"]["reference"])
+        self.assertEqual("reservation-blocked", snapshot["reconciliation_unknown"]["reason"])
+        self.assertTrue(notifier.messages)
+        self.assertFalse(any("payment deadline" in message for message in notifier.messages))
+
+    def test_security_stop_retries_due_alert_without_provider_login_or_reads(self):
+        class BlockAfterWrite(Provider):
+            def reserve(self, *args):
+                super().reserve(*args)
+                raise BlockedError("private response text")
+
+        now = datetime(2099, 9, 24, 11, 0, tzinfo=KST)
+        options = {"armed": True, "once": True}
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual(
+                "blocked",
+                run(trip(), BlockAfterWrite([train()]), Notifier(TransientError(retry_after=60)),
+                    self.state, continuous=True, **options),
+            )
+            self.assertEqual(1, status(self.state)["notifications_pending"])
+            provider, notifier = Provider([train()]), Notifier()
+            with patch.object(provider, "reservations") as reads, patch.object(provider, "search") as search, patch(
+                "korail_watch.engine.time.sleep"
+            ) as sleep, patch.object(provider, "reserve") as reserve:
+                def login():
+                    self.fail("login attempted after durable stop")
+
+                self.assertEqual("blocked", run(trip(), provider, notifier, self.state, on_start=login, **options))
+                self.assertEqual([], notifier.messages)
+                clock.return_value += timedelta(seconds=60)
+                self.assertEqual("blocked", run(trip(), provider, notifier, self.state, on_start=login, **options))
+                reads.assert_not_called()
+                search.assert_not_called()
+                reserve.assert_not_called()
+                sleep.assert_not_called()
+            self.assertEqual(1, len(notifier.messages))
+            self.assertIn("security block", notifier.messages[0])
+            self.assertNotIn("private response text", notifier.messages[0])
+            self.assertNotIn("payment deadline", notifier.messages[0])
+            self.assertEqual(0, status(self.state)["notifications_pending"])
+
     def test_crash_after_provider_write_reconciles_availability_independent_identity(self):
         selected = train()
         reconciled = Hold("R3", train(general=False, special=False), None, None)
@@ -981,7 +1060,7 @@ class EngineTests(unittest.TestCase):
     def test_continuous_refreshes_same_pnr_deadline_and_keeps_paid_overlap_occupied(self):
         original = Hold("H1", train(), "2099-09-24T12:00:00+09:00", 50_000)
         refreshed = Hold("H1", train(), "2099-09-24T13:30:00+09:00", 50_000)
-        paid = Hold("SALE-1", train(), None, 50_000, paid=True)
+        paid = Hold("SALE-1", train(), None, 50_000, paid=True, pnr="H1")
         self._seed_hold(original)
         provider, notifier = Provider(), Notifier()
         provider.remote, provider.paid = [refreshed], [paid]
@@ -1010,9 +1089,51 @@ class EngineTests(unittest.TestCase):
             )
         self.assertIsNone(status(self.state)["hold"])
 
+    def test_continuous_same_pnr_other_paid_segment_resets_expiry_evidence(self):
+        held = Hold("H1", train(), "2099-09-24T12:00:00+09:00", 50_000)
+        self._seed_hold(held)
+        provider, notifier = Provider(), Notifier()
+        options = {"armed": True, "once": True, "continuous": True}
+        now = datetime(2099, 9, 24, 12, 2, tzinfo=KST)
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual("expiry-verifying", run(trip(), provider, notifier, self.state, **options))
+            for date in ("2099-09-24", "2099-09-25"):
+                clock.return_value += timedelta(seconds=31)
+                segment = train(date=date, departure="대전", arrival="부산")
+                provider.paid = [Hold("SALE-2", segment, None, None, paid=True, pnr="H1")]
+                self.assertEqual("payment-pending", run(trip(), provider, notifier, self.state, **options))
+                self.assertIsNone(status(self.state)["expiry_absence"])
+            provider.paid = []
+            self.assertEqual("expiry-verifying", run(trip(), provider, notifier, self.state, **options))
+        self.assertEqual([], status(self.state)["expired_holds"])
+        self.assertEqual([], provider.reserve_calls)
+
+    def test_continuous_refreshes_pending_reminder_without_resetting_backoff(self):
+        provider, notifier = Provider([train()]), Notifier(TransientError(retry_after=60))
+        options = {"armed": True, "once": True, "continuous": True}
+        now = datetime(2099, 9, 24, 11, 0, tzinfo=KST)
+        with patch("korail_watch.engine._now", return_value=now) as clock:
+            self.assertEqual("reserved", run(trip(), provider, notifier, self.state, **options))
+            refreshed = Hold("R1", train(), "2099-09-24T12:11:00+09:00", 50_000)
+            provider.remote = [refreshed]
+            self.assertEqual("payment-pending", run(trip(), provider, notifier, self.state, **options))
+            self.assertEqual(1, len(notifier.messages))
+            self.assertEqual(refreshed.deadline, status(self.state)["hold"]["deadline"])
+            with sqlite3.connect(self.state / "state.sqlite3") as db:
+                payload, attempts, next_attempt = db.execute(
+                    "SELECT payload, attempts, next_attempt FROM outbox WHERE id = 1"
+                ).fetchone()
+            self.assertIn(refreshed.deadline, payload)
+            self.assertEqual((1, now.timestamp() + 60), (attempts, next_attempt))
+            clock.return_value += timedelta(seconds=60)
+            provider.remote = [Hold("R1", train(), None, 50_000)]
+            self.assertEqual("existing-hold", run(trip(), provider, notifier, self.state, armed=True, once=True))
+            self.assertIn("payment deadline unavailable", notifier.messages[-1])
+            self.assertEqual(2, len(notifier.messages))
+
     def test_continuous_paid_overlap_notifies_once_without_resetting_backoff(self):
         held = Hold("H1", train(), "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True, pnr="H1")
         self._seed_hold(held)
         provider = Provider()
         provider.remote, provider.paid = [held], [paid]
@@ -1180,6 +1301,113 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(provider.reserve_calls, [])
         self.assertEqual(status(self.state)["reconciliation_unknown"]["reason"], "other-unpaid-record")
 
+    def test_default_preflight_blocks_unrelated_unpaid_before_each_seat_class(self):
+        other = Hold("OTHER", train(departure="부산", arrival="대구"), None, None)
+
+        class Appears(Provider):
+            def reserve(self, selected, seat_class, adults):
+                self.reserve_calls.append(seat_class)
+                self.remote.append(other)
+                raise SoldOut()
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                provider = Appears([train(general=True, special=True)])
+                state = self.state / str(existing)
+                if existing:
+                    provider.remote.append(other)
+                self.assertEqual(run(trip(), provider, Notifier(), state, armed=True, once=True), "ambiguous")
+                self.assertEqual(provider.reserve_calls, [] if existing else ["general"])
+                self.assertIsNone(status(state)["intent"])
+
+    def test_departure_during_preflight_preserves_account_stop_in_both_modes(self):
+        first = train(dep_time="12:30")
+        later = train(key="LATER", dep_time="13:00")
+        other = Hold("OTHER", train(departure="부산", arrival="대구"), None, None)
+        matches = Trip.matches
+
+        for continuous in (False, True):
+            for outcome in ("blocked", "ambiguous"):
+                with self.subTest(continuous=continuous, outcome=outcome):
+                    now = datetime(2099, 9, 24, 12, 29, tzinfo=KST)
+                    provider = Provider([first, later])
+                    reads = 0
+
+                    def reservations():
+                        nonlocal now, reads
+                        reads += 1
+                        if reads == 2:
+                            now += timedelta(minutes=1)
+                            if outcome == "blocked":
+                                raise BlockedError()
+                            return [other]
+                        return []
+
+                    provider.reservations = reservations
+                    state = self.state / f"{continuous}-{outcome}"
+                    with patch.object(Trip, "matches", lambda trip, train: matches(trip, train, now=now)):
+                        self.assertEqual(
+                            outcome,
+                            run(trip(), provider, Notifier(), state, armed=True, once=True, continuous=continuous),
+                        )
+                    self.assertEqual([], provider.reserve_calls)
+                    self.assertEqual(2, reads)
+
+    def test_same_train_payment_without_matching_pnr_does_not_settle_hold(self):
+        selected = train()
+        for pnr in ("OTHER", None):
+            with self.subTest(pnr=pnr):
+                self.state = self.state.parent / str(pnr)
+                self._seed_hold(Hold("H1", selected, "2099-09-24T13:00:00+09:00", 50_000))
+                provider, notifier = Provider(), Notifier()
+                provider.paid = [Hold("SALE", selected, None, 50_000, paid=True, pnr=pnr)]
+                self.assertEqual(
+                    "payment-pending",
+                    run(trip(), provider, notifier, self.state, armed=True, once=True, continuous=True),
+                )
+                snapshot = status(self.state)
+                self.assertEqual("H1", snapshot["hold"]["reference"])
+                self.assertEqual(pnr, snapshot["paid_tickets"][0]["pnr"])
+                self.assertEqual([], notifier.messages)
+                self.assertEqual([], provider.reserve_calls)
+
+    def test_continuous_freezes_new_bookings_until_outbox_delivery_recovers(self):
+        selected = train()
+        self._seed_hold(Hold("H1", selected, "2099-09-24T13:00:00+09:00", 50_000))
+        provider = Provider([train(key="alternative", dep_time="13:00")])
+        provider.paid = [Hold("PAID", selected, None, 50_000, paid=True, pnr="H1")]
+        notifier = Notifier()
+        with patch.object(notifier, "send", side_effect=BlockedError()):
+            self.assertEqual(
+                run(trip(), provider, notifier, self.state, armed=True, continuous=True, max_cycles=1),
+                "notification-blocked",
+            )
+        self.assertEqual([], provider.reserve_calls)
+        self.assertGreater(status(self.state)["notifications_pending"], 0)
+        self.assertEqual(
+            run(trip(), provider, notifier, self.state, armed=True, continuous=True, once=True),
+            "reserved",
+        )
+        self.assertEqual(len(provider.reserve_calls), 1)
+        self.assertEqual(status(self.state)["notifications_pending"], 0)
+
+    def test_initial_reconciliation_retry_is_bounded_by_cutoff(self):
+        provider = Provider()
+        clock = [datetime(2099, 9, 24, 17, 59, 50, tzinfo=KST)]
+
+        def advance(seconds):
+            clock[0] += timedelta(seconds=seconds)
+
+        with patch.object(provider, "reservations", side_effect=TransientError(retry_after=600)) as read, patch(
+            "korail_watch.engine._now", side_effect=lambda: clock[0]
+        ), patch("korail_watch.engine.time.sleep", side_effect=advance) as sleep:
+            self.assertEqual(
+                run(trip(), provider, Notifier(), self.state, armed=True, continuous=True), "cutoff"
+            )
+        sleep.assert_called_once_with(10)
+        read.assert_called_once_with()
+        self.assertEqual([], provider.reserve_calls)
+
     def test_continuous_preflight_retry_stops_at_cutoff_without_writing(self):
         candidate = train(dep_time="17:59")
         clock = [datetime(2099, 9, 24, 17, 59, 50, tzinfo=KST)]
@@ -1219,7 +1447,7 @@ class EngineTests(unittest.TestCase):
     def test_continuous_search_retries_pending_notification_nonblocking(self):
         selected = train()
         self._seed_hold(Hold("H1", selected, "2099-09-24T13:00:00+09:00", 50_000))
-        paid = Hold("PRIVATE-SALE-REFERENCE", selected, None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", selected, None, 50_000, paid=True, pnr="H1")
         clock = [datetime(2099, 9, 24, 12, 0, tzinfo=KST)]
 
         class Empty(Provider):
@@ -1250,7 +1478,7 @@ class EngineTests(unittest.TestCase):
 
     def test_continuous_restart_adopts_paid_unpaid_overlap_without_pay_instruction(self):
         unpaid = Hold("H1", train(), "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True, pnr="H1")
         provider, notifier = Provider(), Notifier()
         provider.remote, provider.paid = [unpaid], [paid]
         self.assertEqual(
@@ -1291,7 +1519,7 @@ class EngineTests(unittest.TestCase):
         paid_train = train(key="PAID", dep_time="12:30")
         alternative = train(key="ALT", dep_time="13:00")
         self._seed_hold(Hold("H1", paid_train, "2099-09-24T12:20:00+09:00", 50_000))
-        paid = Hold("SALE-1", paid_train, None, 50_000, paid=True)
+        paid = Hold("SALE-1", paid_train, None, 50_000, paid=True, pnr="H1")
         clock = [datetime(2099, 9, 24, 12, 0, tzinfo=KST)]
 
         class Alternative(Provider):
@@ -1615,7 +1843,7 @@ class EngineTests(unittest.TestCase):
             )
         self.assertEqual(status(self.state)["expired_holds"][0]["hold"]["reference"], "Q1")
 
-    def test_continuous_waitlist_fast_payment_uses_exact_train_not_reference(self):
+    def test_continuous_waitlist_fast_payment_matches_train_and_provider_pnr(self):
         candidate = train(general=False, special=False, waitlist=True)
         alternative = train(key="ALT", dep_time="13:00")
         requested = trip(allow_waitlist=True)
@@ -1627,7 +1855,7 @@ class EngineTests(unittest.TestCase):
         class Alternative(QueueProvider):
             def __init__(self):
                 super().__init__([candidate, alternative])
-                self.paid = [Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True)]
+                self.paid = [Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True, pnr="Q1")]
 
             def reserve(self, selected, kind, adults):
                 self.reserve_calls.append((selected, kind, adults))
@@ -1665,7 +1893,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(requested, first, Notifier(), self.state, armed=True, once=True), "queued")
 
         allocated = Hold("Q1", candidate, "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True, pnr="Q1")
         provider, notifier = QueueProvider(), Notifier()
         provider.remote, provider.paid = [allocated], [paid]
         self.assertEqual(
@@ -1693,7 +1921,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(requested, first, Notifier(), self.state, armed=True, once=True), "queued")
 
         provider, notifier = QueueProvider(), Notifier()
-        provider.paid = [Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True)]
+        provider.paid = [Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True, pnr="Q1")]
         self.assertEqual(
             run(requested, provider, notifier, self.state, armed=True, once=True),
             "paid",
@@ -1704,7 +1932,7 @@ class EngineTests(unittest.TestCase):
 
     def test_default_reconciliation_paid_overlap_never_sends_payment_deadline(self):
         unpaid = Hold("H1", train(), "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", train(), None, 50_000, paid=True, pnr="H1")
         provider, notifier = Provider(), Notifier()
         provider.remote, provider.paid = [unpaid], [paid]
         self.assertEqual(
@@ -1727,7 +1955,7 @@ class EngineTests(unittest.TestCase):
             run(requested, Crash([candidate]), Notifier(), self.state, armed=True, once=True)
 
         allocated = Hold("Q1", candidate, "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", candidate, None, 50_000, paid=True, pnr="Q1")
         provider, notifier = QueueProvider(), Notifier()
         provider.remote, provider.paid = [allocated], [paid]
         self.assertEqual(
@@ -1749,7 +1977,7 @@ class EngineTests(unittest.TestCase):
             run(trip(), Crash([selected]), Notifier(), self.state, armed=True, once=True)
 
         unpaid = Hold("H1", selected, "2099-09-24T13:00:00+09:00", 50_000)
-        paid = Hold("PRIVATE-SALE-REFERENCE", selected, None, 50_000, paid=True)
+        paid = Hold("PRIVATE-SALE-REFERENCE", selected, None, 50_000, paid=True, pnr="H1")
         provider, notifier = Provider(), Notifier()
         provider.remote, provider.paid = [unpaid], [paid]
         self.assertEqual(
@@ -1815,6 +2043,28 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(run(trip(), safe_later, Notifier(), self.state, armed=True, once=True), "ambiguous")
         self.assertEqual(safe_later.calls, [])
         self.assertEqual(safe_later.reserve_calls, [])
+
+    def test_restart_reconciles_payment_before_retrying_notification(self):
+        for continuous in (False, True):
+            for overlap in (False, True):
+                with self.subTest(continuous=continuous, overlap=overlap):
+                    state = self.state / f"payment-{continuous}-{overlap}"
+                    selected = train()
+                    provider = Provider([selected])
+                    failed = Notifier(TransientError(retry_after=1))
+                    options = {"armed": True, "once": True, "continuous": continuous}
+                    self.assertEqual("reserved", run(trip(), provider, failed, state, **options))
+                    provider.paid = [Hold("SALE", selected, None, None, paid=True, pnr="R1")]
+                    if not overlap:
+                        provider.remote = []
+                    notifier = Notifier()
+                    now = datetime(2099, 9, 24, 12, 0, tzinfo=KST)
+                    with patch("korail_watch.engine._now", return_value=now):
+                        run(trip(), provider, notifier, state, **options)
+                    self.assertEqual(1, len(notifier.messages))
+                    self.assertIn("payment", notifier.messages[0])
+                    self.assertNotIn("payment deadline", notifier.messages[0])
+                    self.assertEqual(1, len(provider.reserve_calls))
 
     def test_notification_failure_cannot_trigger_another_hold(self):
         provider = Provider([train()])

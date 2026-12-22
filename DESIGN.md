@@ -54,11 +54,14 @@ waitlist while seeking alternatives through the trip cutoff.
 Paid exclusions retain every validated segment on the requested date. A new
 candidate is excluded by exact journey identity or by overlapping a paid segment
 on the same validated canonical train service; legacy keys remain exact-match
-only. Segment overlap is never evidence to mark a hold paid or clear durable
-state, and it does not add transfer-booking support.
+only. Settling a known hold or waitlist requires both the same provider PNR
+(booking reference) and the exact train segment. The paid ticket's sale
+reference and PNR are redacted from CLI status.
 The one-unpaid policy relies on refreshed account snapshots rather than a
 provider-wide lock against simultaneous manual reservations. Unexpected extra
 unpaid records, authentication blocks, or unknown state stop for operator review.
+Reconcile durable holds and waitlists before the startup Telegram message.
+Successful delivery of that message is required before a fresh scan.
 Telegram failures must not trigger another hold. Keep notification pending and
 retry independently with bounded backoff. Include actual provider payment
 deadline, or clearly say unavailable and request immediate app check. Never
@@ -333,15 +336,20 @@ transfers, mark another hold paid, clear durable state, pay, or cancel anything.
 Malformed, conflicting, duplicate, truncated, or incomplete paid records still
 stop safely for review.
 
-The one-unpaid limit is enforced from refreshed account snapshots, not a
-server-wide lock against simultaneous actions in the official app. Pause the
-watcher before creating reservations manually or changing trips; paying the
-currently monitored hold is supported. Unexpected additional unpaid records,
-authentication blocks, or unknown state stop the watcher for manual review.
-Continuous mode never turns these safety stops into blind restarts.
+Both watch modes refresh the account snapshot before every booking attempt,
+including seat-class fallback and deferred waitlist requests. An unrelated
+unpaid reservation, multiple unpaid records, or an incomplete account read
+blocks booking. This check uses the current snapshot, so pause the watcher before
+creating reservations manually in the official app or changing trips. You can
+pay for the monitored hold while it runs.
 
-The armed command logs in, sends a Telegram preflight message, and then starts
-watching. `caffeinate -i` prevents idle system sleep while the terminal process
+The armed command takes the state-directory lock before login and holds it
+through the Telegram preflight message and the rest of the watch. Use one state
+directory per account. If Telegram permanently rejects a pending notification,
+continuous mode can still reconcile an outstanding hold or waitlist. It stops
+with `notification-blocked` when it reaches the next search. Restore Telegram
+delivery and restart with the same state directory to deliver the pending notice
+before another booking. `caffeinate -i` prevents idle system sleep while the terminal process
 runs; closing the terminal or sleeping/restarting the Mac still stops it. Press
 Ctrl-C to stop a foreground watcher. A finite process is deliberate: do not
 configure launchd `KeepAlive` or an unconditional restart, because security and
@@ -417,10 +425,11 @@ tail -f "$HOME/Library/Application Support/korail-watch/state/diagnostics.jsonl"
 In continuous mode, status also retains paid-ticket exclusions and the archive
 of expired holds with their verification evidence. These records prevent the
 same journey or an uncertain expiry from creating a duplicate. Do not edit or
-delete them to force a retry.
+delete them to force a retry. Status redacts paid references and PNRs wherever
+the same identifiers appear, including overlapping unpaid records.
 
 A waitlist notification does not mean a seat is allocated and never asks for
-payment. When Korail allocates the queue entry, the watcher records a hold and
+payment. Waitlist requests permit standing only when `allow_standing` is enabled. When Korail allocates the queue entry, the watcher records a hold and
 sends a new notification. Only then should you open the official Korail app and
 pay before the provider's actual deadline. If the allocated hold has no deadline,
 check the app immediately. The program never invents a payment window and never
@@ -430,7 +439,13 @@ pays for you.
 
 State is stored under
 `~/Library/Application Support/korail-watch/state`. A crash or uncertain
-reservation response leaves an unresolved intent and stops new reservations.
+reservation response leaves an unresolved intent and stops new reservations. Reconciliation clears
+the intent only when the account records identify a unique, conflict-free
+outcome. A security block during dispatch persists across restarts, even when
+the account confirms the reservation. A restart checks durable stops before
+provider login and independently retries any due sanitized stop alert. Before
+retrying a pending payment reminder, the watcher checks provider records and
+refreshes the reminder and stored hold together, keeping the existing backoff.
 Run `korail-watch status`, then inspect reservations and tickets in the official
 Korail app before taking further action. An empty app view alone is not proof
 that an uncertain write failed. Pause before manual booking or changing the trip,
@@ -442,7 +457,10 @@ preserves both the hold and pending notification for operator recovery.
 
 Legacy state remains compatible: a stored hold without a `kind` is treated as a
 seated hold. Continuous mode does not use expiry to resolve an ambiguous write or
-unproven waitlist follow-up. Do not delete queue, hold, paid-exclusion, or archive
+unproven waitlist follow-up. Each expiry check requires the booking PNR to be
+absent from the complete reservation and ticket snapshots. A paid segment with
+that PNR interrupts expiry verification, even if it represents another journey.
+Do not delete queue, hold, paid-exclusion, or archive
 state to force another attempt.
 
 Before attempting a deferred waitlist candidate, the watcher refreshes that exact
@@ -456,7 +474,10 @@ logging existed.
 If a top-level search, reservation-list read, or complete ticket read returns the
 exact P058 expired-session code, the provider logs in again and retries that read
 once with the new client. A second P058 or rejected login remains a safety stop.
-Temporary login transport failures keep the existing read-only backoff behavior.
+Temporary reconciliation failures retry within the remaining trip window.
+The Korail session rejects HTTP redirects for login, reads, and writes.
+Reservation-list validation uses the wire response to distinguish confirmed
+absence from errors the SDK can map to an empty list.
 Session renewal never replays a reservation submission, waitlist follow-up, or
 readback inside a reservation attempt, and it never clears an ambiguous durable
 intent. Renewal events use the same sanitized private diagnostics fields

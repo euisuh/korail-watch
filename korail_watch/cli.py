@@ -107,6 +107,8 @@ def provider_interval(path: Path) -> float:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .engine import DEMO_SCENARIOS
+
     parser = argparse.ArgumentParser(prog="korail-watch")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -130,7 +132,10 @@ def _parser() -> argparse.ArgumentParser:
     status_parser = commands.add_parser("status", help="show durable watcher state")
     status_parser.add_argument("--state-dir", type=Path, default=None)
     commands.add_parser("notify-test", help="send a Telegram test message")
-    commands.add_parser("demo", help="run the offline demonstration")
+    demo_parser = commands.add_parser("demo", help="run the offline demonstration")
+    demo_parser.add_argument(
+        "--scenario", choices=DEMO_SCENARIOS, default="success"
+    )
     return parser
 
 
@@ -139,14 +144,32 @@ def _state_dir(value: Path | None) -> Path:
 
 
 def _status_for_display(value):
-    if isinstance(value, list):
-        return [_status_for_display(item) for item in value]
-    if isinstance(value, dict):
-        displayed = {key: _status_for_display(item) for key, item in value.items()}
-        if value.get("paid") is True and "reference" in value:
-            displayed["reference"] = "[redacted]"
-        return displayed
-    return value
+    paid_references = set()
+
+    def collect(item):
+        if isinstance(item, list):
+            for entry in item:
+                collect(entry)
+        elif isinstance(item, dict):
+            if item.get("paid") is True:
+                for key in ("reference", "pnr"):
+                    reference = item.get(key)
+                    if isinstance(reference, str):
+                        paid_references.add(reference)
+            for entry in item.values():
+                collect(entry)
+
+    def redact(item):
+        if isinstance(item, list):
+            return [redact(entry) for entry in item]
+        if isinstance(item, dict):
+            return {key: redact(entry) for key, entry in item.items()}
+        if isinstance(item, str) and item in paid_references:
+            return "[redacted]"
+        return item
+
+    collect(value)
+    return redact(value)
 
 
 def _warn_unsupported(trip, provider) -> None:
@@ -179,7 +202,7 @@ def _execute(args: argparse.Namespace) -> str:
         from .engine import demo
 
         with tempfile.TemporaryDirectory(prefix="korail-watch-demo-") as directory:
-            result = demo(Path(directory))
+            result = demo(Path(directory), args.scenario)
         return f"Offline demo: {result} (no live reservation)."
 
     if args.command == "notify-test":
@@ -200,26 +223,36 @@ def _execute(args: argparse.Namespace) -> str:
     load_credentials(*required)
     state_dir = _state_dir(args.state_dir)
     configure_diagnostics(state_dir)
-    provider = KorailProvider(interval=provider_interval(args.config))
-    provider.login()
-    _warn_unsupported(trip, provider)
-    if args.command == "check":
-        print("Read-only check started; scanning the full configured window at the safe request rate.", flush=True)
-        return run(trip, provider, None, state_dir, armed=False, once=True)
+    armed = args.command == "watch"
+    notifier = None
+    if armed:
+        from .notifier import TelegramNotifier
 
-    from .notifier import TelegramNotifier
+        notifier = TelegramNotifier()
+    mode = " continuously" if armed and args.continuous else ""
 
-    notifier = TelegramNotifier()
-    mode = " continuously" if args.continuous else ""
-    notifier.send(f"Korail Watch is armed and starting{mode}.")
-    print(f"Armed watch started{mode}; Ctrl-C stops it.", flush=True)
+    def start():
+        provider.login()
+        _warn_unsupported(trip, provider)
+
+    def announce_scan():
+        if armed:
+            notifier.send(f"Korail Watch is armed and starting{mode}.")
+            print(f"Armed watch started{mode}; Ctrl-C stops it.", flush=True)
+        else:
+            print("Read-only check started; scanning the full configured window at the safe request rate.", flush=True)
+
+    provider = KorailProvider(interval=provider_interval(args.config), allow_standing=trip.allow_standing)
     return run(
         trip,
         provider,
         notifier,
         state_dir,
-        armed=True,
-        continuous=args.continuous,
+        armed=armed,
+        once=not armed,
+        continuous=armed and args.continuous,
+        on_start=start,
+        before_scan=announce_scan,
     )
 
 
