@@ -144,7 +144,23 @@ def provider(client=None):
     result = KorailProvider()
     result._sdk = SDK
     result._client = client or FakeClient()
+    reservation_snapshot(result, result._client)
     return result
+
+
+def reservation_snapshot(adapter, client):
+    read = client.reservations
+
+    def captured():
+        items = read()
+        adapter._session.reservation_count = len(items)
+        adapter._session.reservation_status = {
+            item.rsv_id: (item.reservation_type_code, item.seat_no_count, item.standing_no_count)
+            for item in items
+        }
+        return items
+
+    client.reservations = captured
 
 
 def paid_tickets(adapter, *raw_tickets):
@@ -264,6 +280,7 @@ class ProviderTests(unittest.TestCase):
                         return [RawReservation()]
 
                     fresh.reservations = succeeded
+                    reservation_snapshot(adapter, fresh)
                     invoke = adapter.reservations
                 else:
                     old.tickets = expired
@@ -359,6 +376,7 @@ class ProviderTests(unittest.TestCase):
                 elif operation == "reservations":
                     old.reservations = expired
                     fresh.reservations = lambda: []
+                    reservation_snapshot(adapter, fresh)
                     invoke = adapter.reservations
                 else:
                     old.tickets = expired
@@ -702,6 +720,7 @@ class ProviderTests(unittest.TestCase):
 
         client.reserve = reserve
         client.reservations = lambda: [WaitReservation()]
+        reservation_snapshot(adapter, client)
         response = requests.Response()
         response.status_code = 200
         response._content = json.dumps({"strResult": "SUCC", "h_msg_cd": "IRZ000003"}).encode()
@@ -1366,6 +1385,56 @@ class ProviderTests(unittest.TestCase):
                     "korail_watch.korail.time.sleep"
                 ), self.assertRaises(AmbiguousReservation):
                     adapter.tickets()
+
+    def test_login_and_read_redirects_are_rejected_without_forwarding(self):
+        for endpoint in (".login.Login", ".reservation.ReservationView"):
+            with self.subTest(endpoint=endpoint):
+                korail._NEXT_REQUEST = 0.0
+                url = f"https://smart.letskorail.com/classes/com.korail.mobile{endpoint}"
+                session = korail._PacedSession(5, 15)
+                response = requests.Response()
+                response.status_code = 307
+                response.headers["Location"] = "https://untrusted.invalid/redirect"
+                response.url = url
+                response._content = b""
+                with patch.object(session, "send", return_value=response) as send:
+                    with self.assertRaises(requests.HTTPError):
+                        session.post(url, data={"test": "mock"}, allow_redirects=True)
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(send.call_args.args[0].url, url)
+                self.assertFalse(send.call_args.kwargs["allow_redirects"])
+
+    def test_reservation_absence_requires_authoritative_wire_response(self):
+        for payload, authoritative in (
+            ({"strResult": "SUCC", "jrny_infos": {"jrny_info": []}}, True),
+            ({"strResult": "FAIL", "h_msg_cd": "P100"}, True),
+            ({"strResult": "FAIL", "h_msg_cd": "WRD000061"}, False),
+            ({"strResult": "FAIL", "h_msg_cd": "UNKNOWN"}, False),
+            ({"strResult": "SUCC", "jrny_infos": {"jrny_info": {}}}, False),
+            ({"strResult": "SUCC"}, False),
+        ):
+            with self.subTest(payload=payload):
+                korail._NEXT_REQUEST = 0.0
+                adapter = KorailProvider()
+                adapter._sdk = SDK
+                adapter._client = FakeClient()
+                url = "https://smart.letskorail.com/classes/com.korail.mobile.reservation.ReservationView"
+                response = requests.Response()
+                response.status_code = 200
+                response._content = json.dumps(payload).encode()
+                response.url = url
+
+                def sdk_read():
+                    adapter._session.get(url)
+                    return []
+
+                adapter._client.reservations = sdk_read
+                with patch.object(requests.Session, "request", return_value=response):
+                    if authoritative:
+                        self.assertEqual([], adapter.reservations())
+                    else:
+                        with self.assertRaises(AmbiguousReservation):
+                            adapter.reservations()
 
     def test_session_paces_every_request_and_applies_timeout(self):
         clock = [100.0]

@@ -12,7 +12,7 @@ from collections import deque
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from . import diagnostics
 from .domain import (
@@ -363,12 +363,12 @@ def _drain_outbox(db: sqlite3.Connection, notifier, *, wait: bool = False) -> No
             return
 
 
-def _drain_queue_outbox(db: sqlite3.Connection, notifier) -> None:
+def _drain_queue_outbox(db: sqlite3.Connection, notifier) -> bool:
     try:
         _drain_outbox(db, notifier, wait=False)
     except BlockedError:
-        # A broken notification channel must not delay allocation detection.
-        pass
+        return False
+    return True
 
 
 def _windows(trip: Trip) -> list[str]:
@@ -813,6 +813,10 @@ def _reconcile(
             with db:
                 _set(db, "reconciliation_unknown", {"created_at": _now().isoformat()})
         return "ambiguous"
+    except TransientError:
+        if intent:
+            return "ambiguous"
+        raise
     except Exception:
         return "ambiguous" if intent else "error"
 
@@ -865,6 +869,15 @@ def _reconcile(
             _preserve_mismatch(db, matching)
         return "ambiguous"
 
+    unpaid = [hold for hold in remote if not hold.paid]
+    if len(unpaid) > 1 or any(not _matches_trip(trip, hold.train) for hold in unpaid):
+        with db:
+            _set(db, "reconciliation_unknown", {
+                "created_at": _now().isoformat(),
+                "reason": "multiple-unpaid-records" if len(unpaid) > 1 else "other-unpaid-record",
+            })
+        return "ambiguous"
+
     matching = next(
         (hold for hold in remote if hold.kind != "waitlist" and _matches_trip(trip, hold.train)),
         None,
@@ -900,6 +913,7 @@ def _attempt(
     provider,
     train: Train,
     kinds: tuple[tuple[str, bool], ...],
+    notifier,
     *,
     continuous: bool = False,
     wait: bool = False,
@@ -907,35 +921,43 @@ def _attempt(
     for kind, available in kinds:
         if not available:
             continue
-        if _past_cutoff(trip):
-            return "cutoff"
-        if not trip.matches(train):
-            return None
-        if continuous:
-            while True:
-                if _past_cutoff(trip):
-                    return "cutoff"
-                if not trip.matches(train):
-                    return None
-                try:
-                    preflight = _continuous_preflight(db, trip, provider, train)
-                    break
-                except TransientError as exc:
-                    if not wait:
-                        return "incomplete"
-                    delay = max(1.0, exc.retry_after if exc.retry_after is not None else 30.0)
-                    remaining = _until_cutoff(trip)
-                    if not remaining:
-                        return "cutoff"
-                    time.sleep(min(delay, remaining))
+        while True:
             if _past_cutoff(trip):
                 return "cutoff"
             if not trip.matches(train):
                 return None
-            if preflight == "paid-excluded":
-                return None
-            if preflight:
-                return preflight
+            if continuous:
+                if not _drain_queue_outbox(db, notifier):
+                    return "notification-blocked"
+                pending = db.execute("SELECT next_attempt FROM outbox ORDER BY id LIMIT 1").fetchone()
+                if pending:
+                    if not wait:
+                        return "incomplete"
+                    delay = max(0.0, pending[0] - _now().timestamp())
+                    time.sleep(min(delay, _until_cutoff(trip)))
+                    continue
+            try:
+                preflight = (
+                    _continuous_preflight(db, trip, provider, train)
+                    if continuous else _reconcile(db, trip, provider)
+                )
+                break
+            except TransientError as exc:
+                if not wait:
+                    return "incomplete"
+                delay = max(1.0, exc.retry_after if exc.retry_after is not None else 30.0)
+                remaining = _until_cutoff(trip)
+                if not remaining:
+                    return "cutoff"
+                time.sleep(min(delay, remaining))
+        if _past_cutoff(trip):
+            return "cutoff"
+        if not trip.matches(train):
+            return None
+        if preflight == "paid-excluded":
+            return None
+        if preflight:
+            return preflight
         attempt_id = uuid.uuid4().hex
         intent = {
             "train": _train_data(train),
@@ -1082,8 +1104,8 @@ def _search(
         while pages:
             if _past_cutoff(trip):
                 return "cutoff"
-            if continuous:
-                _drain_queue_outbox(db, notifier)
+            if continuous and not _drain_queue_outbox(db, notifier):
+                return "notification-blocked"
             departure, arrival, after, limit, position = pages.popleft()
             with db:
                 _set(db, "cursor", (position + 1) % len(targets))
@@ -1124,6 +1146,7 @@ def _search(
                         provider,
                         train,
                         immediate,
+                        notifier,
                         continuous=continuous,
                         wait=armed and not once,
                     )
@@ -1279,6 +1302,7 @@ def _search(
                     provider,
                     refreshed_candidate,
                     refreshed_kinds,
+                    notifier,
                     continuous=continuous,
                     wait=armed and not once,
                 )
@@ -1317,8 +1341,9 @@ def run(
     once: bool = False,
     max_cycles: int | None = None,
     continuous: bool = False,
+    on_start: Callable[[], None] | None = None,
 ) -> str:
-    """Reconcile, scan fairly, and at most create one durable unpaid hold."""
+    """Initialize under the state lock, reconcile, and scan for an unpaid hold."""
     if not isinstance(trip, Trip):
         raise TypeError("trip must be a Trip")
     if continuous and not armed:
@@ -1332,6 +1357,8 @@ def run(
     with _lock(state_dir) as acquired:
         if not acquired:
             return "locked"
+        if on_start is not None:
+            on_start()
         with closing(_connect(state_dir)) as db:
             while True:
                 local = _get(db, "hold")
@@ -1415,7 +1442,13 @@ def run(
                 except TransientError as exc:
                     if once:
                         return "incomplete"
-                    time.sleep(max(1.0, exc.retry_after if exc.retry_after is not None else 30.0))
+                    delay = max(1.0, exc.retry_after if exc.retry_after is not None else 30.0)
+                    remaining = _until_cutoff(trip)
+                    if not remaining:
+                        return "cutoff"
+                    time.sleep(min(delay, remaining))
+                    if _past_cutoff(trip):
+                        return "cutoff"
                     continue
                 if result:
                     if continuous:
@@ -1510,15 +1543,19 @@ def status(state_dir: Path) -> dict:
         }
 
 
-def demo(state_dir: Path) -> str:
+def demo(state_dir: Path, scenario: str = "success") -> str:
     """Exercise the armed path entirely offline."""
+    if scenario not in {"success", "lost-response", "unknown-write"}:
+        raise ValueError("unknown simulation scenario")
     tomorrow = _now().date() + timedelta(days=1)
     trip = Trip(tomorrow.isoformat(), "12:00", "18:00", ("서울", "용산", "수서"), ("대전", "서대전"))
     train = Train("demo", trip.date, "서울", "대전", "12:30", "13:30", True, True)
 
     class Provider:
+        hold = None
+
         def reservations(self):
-            return []
+            return [self.hold] if self.hold else []
 
         def tickets(self):
             return []
@@ -1528,7 +1565,12 @@ def demo(state_dir: Path) -> str:
 
         def reserve(self, selected, seat_class, adults):
             assert selected is train and seat_class == "general" and adults == 1
-            return Hold("DEMO", train, None, 0)
+            if scenario == "unknown-write":
+                raise AmbiguousReservation()
+            self.hold = Hold("DEMO", train, None, 0)
+            if scenario == "lost-response":
+                raise AmbiguousReservation()
+            return self.hold
 
     class Notifier:
         def send(self, text):

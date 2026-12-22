@@ -161,7 +161,9 @@ esac
                     "korail_watch.diagnostics.configure", side_effect=lambda path: calls.append(("configure", path))
                 ), patch("korail_watch.korail.KorailProvider", return_value=Provider()), patch(
                     "korail_watch.notifier.TelegramNotifier", return_value=Notifier()
-                ), patch("korail_watch.engine.run", return_value="not-found"):
+                ), patch("korail_watch.engine._reconcile", return_value=None), patch(
+                    "korail_watch.engine._search", return_value="not-found"
+                ):
                     self.assertEqual(0, cli.main(argv))
                 self.assertEqual([("configure", state), "login"], calls)
 
@@ -368,6 +370,32 @@ esac
         self.assertEqual(2, displayed.count("[redacted]"))
         self.assertNotIn("sale-ref-return-password", displayed)
         self.assertNotIn("nested-paid-secret", displayed)
+
+    def test_network_commands_do_not_login_or_notify_when_locked(self):
+        from korail_watch.engine import _lock
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = self._trip_config(directory)
+            state = Path(directory) / "state"
+            with _lock(state) as acquired, patch("korail_watch.cli.load_credentials"), patch(
+                "korail_watch.korail.KorailProvider"
+            ) as provider, patch("korail_watch.notifier.TelegramNotifier") as notifier:
+                self.assertTrue(acquired)
+                for command in (["check"], ["watch", "--arm"]):
+                    args = cli._parser().parse_args(command + ["--config", str(config), "--state-dir", str(state)])
+                    self.assertEqual("locked", cli._execute(args))
+                provider.return_value.login.assert_not_called()
+                notifier.return_value.send.assert_not_called()
+
+    def test_demo_replays_failure_scenarios_offline(self):
+        for scenario, expected in (("lost-response", "existing-hold"), ("unknown-write", "ambiguous")):
+            with self.subTest(scenario=scenario), patch(
+                "socket.socket.connect", side_effect=AssertionError("network")
+            ), patch("korail_watch.cli.load_credentials") as load, redirect_stdout(StringIO()) as output:
+                for _ in range(2):
+                    self.assertEqual(0, cli.main(["demo", "--scenario", scenario]))
+                load.assert_not_called()
+                self.assertEqual(output.getvalue(), f"Offline demo: {expected} (no live reservation).\n" * 2)
 
     def test_demo_does_not_touch_default_state(self):
         with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):

@@ -33,9 +33,10 @@ _RESERVATION_WAIT = (
     "https://smart.letskorail.com:443/classes/"
     "com.korail.mobile.reservationWait.ReservationWait"
 )
-# MyTicketList's observed empty code plus the pinned SDK's generic no-result
-# codes. Its train-search-only WRD000061 code is deliberately excluded.
-_EMPTY_TICKET_CODES = frozenset(("WRT300005", "P100", "WRG000000"))
+# The SDK also treats a train-search-only code as empty. Account reads
+# accept the general no-result codes and MyTicketList's observed empty code.
+_EMPTY_RESERVATION_CODES = frozenset(("P100", "WRG000000"))
+_EMPTY_TICKET_CODES = _EMPTY_RESERVATION_CODES | {"WRT300005"}
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -58,6 +59,7 @@ class _PacedSession(requests.Session):
         self.reservation_status: dict[
             str, tuple[str | None, int | None, int | None] | None
         ] = {}
+        self.reservation_count: int | None = None
         self.search_status: dict[str, tuple[str | None, str | None]] = {}
         self.ticket_status: dict[tuple[str, str], str] = {}
         self.ticket_complete = False
@@ -82,16 +84,10 @@ class _PacedSession(requests.Session):
         endpoint = url.rstrip("/")
         operation, stage = _request_context(endpoint, self.reservation_active)
         self.last_operation, self.last_stage = operation, stage
-        if (
-            endpoint.endswith(".certification.TicketReservation")
-            or endpoint == _RESERVATION_WAIT
-        ):
-            # A redirect could follow a completed write and turn a later connect
-            # timeout into a false "not sent" signal. Never follow one here.
-            kwargs["allow_redirects"] = False
-            if endpoint.endswith(".certification.TicketReservation") and self.reservation_overrides:
-                key = "params" if "params" in kwargs else "data"
-                kwargs[key] = {**(kwargs.get(key) or {}), **self.reservation_overrides}
+        kwargs["allow_redirects"] = False
+        if endpoint.endswith(".certification.TicketReservation") and self.reservation_overrides:
+            key = "params" if "params" in kwargs else "data"
+            kwargs[key] = {**(kwargs.get(key) or {}), **self.reservation_overrides}
         with _PACE_LOCK:
             delay = _NEXT_REQUEST - time.monotonic()
             if delay > 0:
@@ -111,9 +107,10 @@ class _PacedSession(requests.Session):
             outcome = "ambiguous" if operation == "reserve" else "transient"
             self._diagnose(operation, stage, outcome, exc=exc)
             raise
-        if operation == "reserve" and 300 <= response.status_code < 400:
+        if 300 <= response.status_code < 400:
             exc = requests.HTTPError(response=response)
-            self._diagnose(operation, stage, "ambiguous", response=response, exc=exc)
+            outcome = "ambiguous" if operation == "reserve" else "blocked"
+            self._diagnose(operation, stage, outcome, response=response, exc=exc)
             raise exc
         if response.status_code == 429:
             retry = _retry_after(response.headers.get("Retry-After"))
@@ -177,21 +174,41 @@ class _PacedSession(requests.Session):
         self.search_status = snapshot
 
     def _capture_reservation_status(self, response) -> None:
+        self.reservation_status = {}
+        self.reservation_count = None
         snapshot: dict[str, tuple[str | None, int | None, int | None] | None] = {}
+        count = 0
         try:
-            journeys = response.json().get("jrny_infos", {}).get("jrny_info", [])
+            payload = response.json()
+            if payload.get("strResult") == "FAIL":
+                if (
+                    payload.get("h_msg_cd") in _EMPTY_RESERVATION_CODES
+                    and payload.get("jrny_infos") in (None, {"jrny_info": []})
+                ):
+                    self.reservation_count = 0
+                return
+            if payload.get("strResult") != "SUCC":
+                return
+            journeys = payload["jrny_infos"]["jrny_info"]
+            if not isinstance(journeys, list):
+                return
             for journey in journeys:
-                for train in journey.get("train_infos", {}).get("train_info", []):
-                    reference = str(train["h_pnr_no"])
+                trains = journey["train_infos"]["train_info"]
+                if not isinstance(trains, list) or not trains:
+                    return
+                for train in trains:
+                    reference = _required(train, "h_pnr_no")
                     value = (
                         train.get("h_rsv_tp_cd"),
                         _integer(train.get("h_tot_seat_cnt")),
                         _integer(train.get("h_tot_stnd_cnt")),
                     )
                     snapshot[reference] = value if reference not in snapshot or snapshot[reference] == value else None
-        except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-            pass
+                    count += 1
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return
         self.reservation_status = snapshot
+        self.reservation_count = count
 
     def _capture_ticket_status(self, response) -> None:
         self.ticket_status = {}
@@ -396,7 +413,15 @@ class KorailProvider:
     def reservations(self) -> list[Hold]:
         def read(client, _sdk):
             self._session.reservation_status = {}
-            return [self._hold(item, paid=False) for item in client.reservations()]
+            self._session.reservation_count = None
+            raw = client.reservations()
+            if (
+                not isinstance(raw, list)
+                or len(raw) != self._session.reservation_count
+                or {str(item.rsv_id) for item in raw} != set(self._session.reservation_status)
+            ):
+                raise AmbiguousReservation("Korail reservation list is incomplete")
+            return [self._hold(item, paid=False) for item in raw]
 
         try:
             return self._read("reservations", read)
@@ -654,6 +679,9 @@ class KorailProvider:
         if isinstance(exc, requests.HTTPError):
             response = exc.response
             status = response.status_code if response is not None else None
+            if status is not None and 300 <= status < 400 and not mutation:
+                self._diagnose_error(operation, stage, "blocked", exc)
+                raise BlockedError("Korail returned an unexpected redirect") from None
             if status in (401, 403):
                 self._diagnose_error(operation, stage, "blocked", exc)
                 raise BlockedError("Korail rejected the authenticated session") from None

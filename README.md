@@ -3,7 +3,7 @@
 Korail Watch is a small macOS-first Python CLI that searches every configured
 station pair for one adult. It prefers an immediate travel entitlement and joins
 one waitlist only after a complete pass finds no immediate option. It never pays,
-cancels, or creates concurrent unpaid bookings.
+cancels, or books when a fresh account snapshot shows an unpaid reservation.
 
 This project uses Korail's unofficial mobile interface through a pinned
 [`korail2` fork](https://github.com/dhfhfk/korail2/tree/4b134266fff097ea0fd54e9f760cb128b6c8f878).
@@ -21,7 +21,7 @@ Telegram으로 알려 주는 macOS용 CLI입니다. 결제와 취소는 하지 �
 
 | Claim | What the project says |
 |---|---|
-| Never pays | It never pays, cancels, or creates concurrent unpaid bookings. Reservations are not payments; pay in the official Korail app before the deadline. |
+| Never pays | Pay for your reservation in the official Korail app before its deadline. Both watch modes check the account for unpaid reservations before every booking attempt. |
 | Rate-limited | `provider.interval` below 5 seconds is rejected. The HTTP session enforces a 5 second floor plus up to 0.5 seconds of random jitter, with one authenticated session and no parallel accounts. |
 | Offline-tested | The offline test suite passes no credentials and contacts neither Korail nor Telegram. Credentialed login, a read-only full-window search, and Telegram were verified on 2026-09-17. Waitlist mutation and standing or mixed booking have not been live-tested. |
 | Credentials handling | `configure` prompts without echo and writes `credentials.toml` with mode `0600`. Credentials are never accepted as command-line arguments, and a group- or world-accessible credentials file fails to load. |
@@ -33,6 +33,13 @@ Unofficial interface; may conflict with Korail's terms of service. Details are i
 - Use it for your own trip with your own account. Do not run several accounts or instances.
 - Do not lower the request interval or add code to get around Korail's rate limits or bot detection. The 5 second floor is a deliberate limit, not a default to tune away.
 - The interface is unofficial and may conflict with Korail's terms of service. Read them and decide for yourself; the authors accept no responsibility for account action or missed trains.
+
+## Offline simulator
+
+`korail-watch demo` simulates a successful reservation. Replay a lost reply after
+a confirmed hold with `korail-watch demo --scenario lost-response`, or an
+unconfirmed write with `korail-watch demo --scenario unknown-write`. Each run
+uses temporary state and simulated Korail and Telegram clients.
 
 ## Documentation
 

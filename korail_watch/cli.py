@@ -130,7 +130,10 @@ def _parser() -> argparse.ArgumentParser:
     status_parser = commands.add_parser("status", help="show durable watcher state")
     status_parser.add_argument("--state-dir", type=Path, default=None)
     commands.add_parser("notify-test", help="send a Telegram test message")
-    commands.add_parser("demo", help="run the offline demonstration")
+    demo_parser = commands.add_parser("demo", help="run the offline demonstration")
+    demo_parser.add_argument(
+        "--scenario", choices=("success", "lost-response", "unknown-write"), default="success"
+    )
     return parser
 
 
@@ -179,7 +182,7 @@ def _execute(args: argparse.Namespace) -> str:
         from .engine import demo
 
         with tempfile.TemporaryDirectory(prefix="korail-watch-demo-") as directory:
-            result = demo(Path(directory))
+            result = demo(Path(directory), args.scenario)
         return f"Offline demo: {result} (no live reservation)."
 
     if args.command == "notify-test":
@@ -200,26 +203,33 @@ def _execute(args: argparse.Namespace) -> str:
     load_credentials(*required)
     state_dir = _state_dir(args.state_dir)
     configure_diagnostics(state_dir)
+    armed = args.command == "watch"
+    notifier = None
+    if armed:
+        from .notifier import TelegramNotifier
+
+        notifier = TelegramNotifier()
+    mode = " continuously" if armed and args.continuous else ""
+
+    def start():
+        provider.login()
+        _warn_unsupported(trip, provider)
+        if armed:
+            notifier.send(f"Korail Watch is armed and starting{mode}.")
+            print(f"Armed watch started{mode}; Ctrl-C stops it.", flush=True)
+        else:
+            print("Read-only check started; scanning the full configured window at the safe request rate.", flush=True)
+
     provider = KorailProvider(interval=provider_interval(args.config))
-    provider.login()
-    _warn_unsupported(trip, provider)
-    if args.command == "check":
-        print("Read-only check started; scanning the full configured window at the safe request rate.", flush=True)
-        return run(trip, provider, None, state_dir, armed=False, once=True)
-
-    from .notifier import TelegramNotifier
-
-    notifier = TelegramNotifier()
-    mode = " continuously" if args.continuous else ""
-    notifier.send(f"Korail Watch is armed and starting{mode}.")
-    print(f"Armed watch started{mode}; Ctrl-C stops it.", flush=True)
     return run(
         trip,
         provider,
         notifier,
         state_dir,
-        armed=True,
-        continuous=args.continuous,
+        armed=armed,
+        once=not armed,
+        continuous=armed and args.continuous,
+        on_start=start,
     )
 
 

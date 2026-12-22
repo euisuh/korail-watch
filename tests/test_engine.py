@@ -1180,6 +1180,62 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(provider.reserve_calls, [])
         self.assertEqual(status(self.state)["reconciliation_unknown"]["reason"], "other-unpaid-record")
 
+    def test_default_preflight_blocks_unrelated_unpaid_before_each_seat_class(self):
+        other = Hold("OTHER", train(departure="부산", arrival="대구"), None, None)
+
+        class Appears(Provider):
+            def reserve(self, selected, seat_class, adults):
+                self.reserve_calls.append(seat_class)
+                self.remote.append(other)
+                raise SoldOut()
+
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                provider = Appears([train(general=True, special=True)])
+                state = self.state / str(existing)
+                if existing:
+                    provider.remote.append(other)
+                self.assertEqual(run(trip(), provider, Notifier(), state, armed=True, once=True), "ambiguous")
+                self.assertEqual(provider.reserve_calls, [] if existing else ["general"])
+                self.assertIsNone(status(state)["intent"])
+
+    def test_continuous_freezes_new_bookings_until_outbox_delivery_recovers(self):
+        selected = train()
+        self._seed_hold(Hold("H1", selected, "2099-09-24T13:00:00+09:00", 50_000))
+        provider = Provider([train(key="alternative", dep_time="13:00")])
+        provider.paid = [Hold("PAID", selected, None, 50_000, paid=True)]
+        notifier = Notifier()
+        with patch.object(notifier, "send", side_effect=BlockedError()):
+            self.assertEqual(
+                run(trip(), provider, notifier, self.state, armed=True, continuous=True, max_cycles=1),
+                "notification-blocked",
+            )
+        self.assertEqual([], provider.reserve_calls)
+        self.assertGreater(status(self.state)["notifications_pending"], 0)
+        self.assertEqual(
+            run(trip(), provider, notifier, self.state, armed=True, continuous=True, once=True),
+            "reserved",
+        )
+        self.assertEqual(len(provider.reserve_calls), 1)
+        self.assertEqual(status(self.state)["notifications_pending"], 0)
+
+    def test_initial_reconciliation_retry_is_bounded_by_cutoff(self):
+        provider = Provider()
+        clock = [datetime(2099, 9, 24, 17, 59, 50, tzinfo=KST)]
+
+        def advance(seconds):
+            clock[0] += timedelta(seconds=seconds)
+
+        with patch.object(provider, "reservations", side_effect=TransientError(retry_after=600)) as read, patch(
+            "korail_watch.engine._now", side_effect=lambda: clock[0]
+        ), patch("korail_watch.engine.time.sleep", side_effect=advance) as sleep:
+            self.assertEqual(
+                run(trip(), provider, Notifier(), self.state, armed=True, continuous=True), "cutoff"
+            )
+        sleep.assert_called_once_with(10)
+        read.assert_called_once_with()
+        self.assertEqual([], provider.reserve_calls)
+
     def test_continuous_preflight_retry_stops_at_cutoff_without_writing(self):
         candidate = train(dep_time="17:59")
         clock = [datetime(2099, 9, 24, 17, 59, 50, tzinfo=KST)]

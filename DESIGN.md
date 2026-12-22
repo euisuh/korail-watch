@@ -333,15 +333,20 @@ transfers, mark another hold paid, clear durable state, pay, or cancel anything.
 Malformed, conflicting, duplicate, truncated, or incomplete paid records still
 stop safely for review.
 
-The one-unpaid limit is enforced from refreshed account snapshots, not a
-server-wide lock against simultaneous actions in the official app. Pause the
-watcher before creating reservations manually or changing trips; paying the
-currently monitored hold is supported. Unexpected additional unpaid records,
-authentication blocks, or unknown state stop the watcher for manual review.
-Continuous mode never turns these safety stops into blind restarts.
+Both watch modes refresh the account snapshot before every booking attempt,
+including seat-class fallback and deferred waitlist requests. An unrelated
+unpaid reservation, multiple unpaid records, or an incomplete account read
+blocks booking. This check uses the current snapshot, so pause the watcher before
+creating reservations manually in the official app or changing trips. You can
+pay for the monitored hold while it runs.
 
-The armed command logs in, sends a Telegram preflight message, and then starts
-watching. `caffeinate -i` prevents idle system sleep while the terminal process
+The armed command takes the state-directory lock before login and holds it
+through the Telegram preflight message and the rest of the watch. Use one state
+directory per account. If Telegram permanently rejects a pending notification,
+continuous mode can still reconcile an outstanding hold or waitlist. It stops
+with `notification-blocked` when it reaches the next search. Restore Telegram
+delivery and restart with the same state directory to deliver the pending notice
+before another booking. `caffeinate -i` prevents idle system sleep while the terminal process
 runs; closing the terminal or sleeping/restarting the Mac still stops it. Press
 Ctrl-C to stop a foreground watcher. A finite process is deliberate: do not
 configure launchd `KeepAlive` or an unconditional restart, because security and
@@ -456,7 +461,10 @@ logging existed.
 If a top-level search, reservation-list read, or complete ticket read returns the
 exact P058 expired-session code, the provider logs in again and retries that read
 once with the new client. A second P058 or rejected login remains a safety stop.
-Temporary login transport failures keep the existing read-only backoff behavior.
+Temporary reconciliation failures retry within the remaining trip window.
+The Korail session rejects HTTP redirects for login, reads, and writes.
+Reservation-list validation uses the wire response to distinguish confirmed
+absence from errors the SDK can map to an empty list.
 Session renewal never replays a reservation submission, waitlist follow-up, or
 readback inside a reservation attempt, and it never clears an ambiguous durable
 intent. Renewal events use the same sanitized private diagnostics fields
